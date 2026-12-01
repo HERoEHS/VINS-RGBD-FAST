@@ -26,6 +26,7 @@
 #include "../utility/leg_event_detector.h"
 #include "../utility/bgz_lock.h"
 #include "../utility/warmup_init_gate.h"
+#include "../utility/init_motion_diag.h"  // [SW1-2155 후속] [INIT-DIAG] 진단 줄
 #include "../utility/depth_adopt_probe.h"
 #include "../utility/reboot_seed.h"   // [SW1-1936] BridgeSnap·MotionGatedYaw 멤버
 #include "../utility/hf_image_gate.h"
@@ -111,6 +112,12 @@ public:
     void captureRebootSeed(double stamp);
     // 재init 완료 시 다리(휠/gyro 델타)를 얹어 T_seed 확정
     void finalizeRebootSeed();
+    // [SW1-2155 후속] [INIT-DIAG] 진단 줄 — 동작 무변경(기록만). 첫 자세·init 끝마다 한 줄, 표본은 INITIAL 동안만.
+    void logFirstPoseDiag(
+        double t, const std::vector<pair<double, pair<Eigen::Vector3d, Eigen::Vector3d>>> &imu_vector);
+    void logInitEndDiag(const char *path);
+    void feedInitDiag(double t, const Eigen::Vector3d &acc, const Eigen::Vector3d &gyr);
+    void logSessionEndDiag(double stamp);  // 재부팅 캡처 직전 — 세션 안 방향 흐름(읽기만)
     // 발행단 합성: published = T_seed ∘ session (seed_active_ 아니면 무변경)
     void seedTransform(Eigen::Vector3d &p, Eigen::Matrix3d &R) const;
     // [SW1-1866 vins-output-map-anchor] 발행단 종합 변환: 출력 핀 ∘ T_seed ∘ session.
@@ -269,6 +276,15 @@ public:
     std::atomic<bool> leg_gate_active_now_{false};  // 다리 이벤트 진행 중(게이트 표본 입력, inputLegState 갱신)
     bool warmup_fallback_logged_{false};   // 저신뢰(폴백) init 경고 1회
     bool warmup_realign_logged_{false};    // 폴백 후 재정렬 기회 신호 1회(v1=로그만)
+    // [SW1-2155 후속] [INIT-DIAG] 진단 상태 — 누적기·첫자세 시각은 clearState 에서 비우고, 세션 번호는
+    //   프로세스 수명 동안 센다(재부팅 횟수와 줄을 잇기 위해).
+    init_motion_diag::Accumulator init_motion_diag_;
+    int             init_diag_session_{0};        // 첫 자세를 잡은 횟수(1 = 기동)
+    double          init_diag_first_t_{-1.0};     // 이 세션 첫자세 프레임 시각(<0 = 아직)
+    Eigen::Vector3d init_diag_first_acc_{Eigen::Vector3d::Zero()};  // initFirstIMUPose 가 구한 평균 가속도
+    bool            init_diag_end_valid_{false};  // 이 세션 init 이 끝났나(세션끝 줄용)
+    double          init_diag_end_yaw_{0.0};      // init 끝 프레임 yaw [rad] — clean_yaw_ 와 같은 식
+    double          init_diag_end_acc_{0.0};      // init 끝 프레임 다리 누적기 값 — clean_bridge_ 와 같은 규약
 
     // [SW1-1866 reboot-pose-seed] 재초기화 pose 시드 계승 (수학=utility/reboot_seed.h)
     //   ── T_seed(발행 합성 오프셋)와 다리 적분·캡처 스냅샷은 clearState에서 지우지

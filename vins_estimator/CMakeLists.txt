@@ -243,6 +243,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_stale_frame_gate test/test_stale_frame_gate.cpp SKIP_LINKING_MAIN_LIBRARIES)
   target_link_libraries(test_stale_frame_gate vins_lib)
 
+  # [SW1-2155 후속] [INIT-DIAG] init 진단 줄 — 순수 누적기·형식 + 실물 Estimator 배선(세션 경계·INITIAL 한정)
+  ament_add_gtest(test_init_motion_diag test/test_init_motion_diag.cpp SKIP_LINKING_MAIN_LIBRARIES)
+  target_link_libraries(test_init_motion_diag vins_lib)
+
   # [SW1-1880] static init 자세 부여(장부>창 결함) — Estimator 실물 링크 회귀 테스트
   ament_add_gtest(test_static_init_pose_assign test/test_static_init_pose_assign.cpp)
   target_link_libraries(test_static_init_pose_assign vins_lib)

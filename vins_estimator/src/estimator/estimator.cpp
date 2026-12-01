@@ -265,6 +265,10 @@ void Estimator::clearState()
     //   init이 보류된다(GUARD_RESET_PATH_CHECKLIST Q3: 병리 중 리셋의 게이트 우회 차단).
     warmup_gate_.reset();
     warmup_fallback_logged_ = false;
+    // [SW1-2155 후속] [INIT-DIAG] 새 세션 — 누적·첫자세 시각만 비우고 세션 번호는 이어 센다
+    init_motion_diag_.reset();
+    init_diag_first_t_   = -1.0;
+    init_diag_end_valid_ = false;
     warmup_realign_logged_  = false;
 
     drift_correct_r = Matrix3d::Identity();
@@ -520,6 +524,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
         if (!initFirstPoseFlag)
         {
             initFirstIMUPose(imu_vector);
+            logFirstPoseDiag(curTime, imu_vector);  // [SW1-2155 후속] 기록만(동작 무변경)
             // [SW1-1938] 새 세션 yaw 원점 = 이 프레임(R0 의 yaw 를 0 으로 둔다, 운영 static init).
             //   동적 초기화가 성공하면 visualInitialAlign* 가 창의 첫 프레임으로 다시 잡는다.
             seed_origin_t_ = curTime;
@@ -539,6 +544,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
             //   그 프레임들이 첫 새 표본을 거짓 dt 로 되풀이 적분하므로 이 방어가 여전히 필요하다.
             seed_timed_yaw_.add(imu_vector[i].first, imu_vector[i].second.second,
                                 last_wheel_speed_.load() >= bgz_lock::kStillWheelMax, seed_bias_z_);
+            feedInitDiag(imu_vector[i].first, imu_vector[i].second.first, imu_vector[i].second.second);
         }
         prevTime = curTime;
         // [SW1-1938] 프레임 시각의 누적기 값 — imu_vector 끝의 lookahead 표본(curTime 너머)은 빼고 잰다.
@@ -641,6 +647,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                 {
                     solver_flag = NON_LINEAR;
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
+                    logInitEndDiag("depth");  // [SW1-2155 후속] 기록만(동작 무변경)
                     solveOdometry();
                     slideWindow();
                     f_manager.removeFailures();
@@ -700,6 +707,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                         updateLatestStates();
                         solver_flag = NON_LINEAR;
                         finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
+                        logInitEndDiag("static");  // [SW1-2155 후속] 기록만(동작 무변경)
                         slideWindow();
                         ROS_INFO("Initialization finish!");
                         // [SW1-1837] VI 초기화 완료 → 지면평면 초기화 후 제약 활성
@@ -719,6 +727,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                     updateLatestStates();
                     solver_flag = NON_LINEAR;
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
+                    logInitEndDiag("noimu");  // [SW1-2155 후속] 기록만(동작 무변경)
                     slideWindow();
                     ROS_INFO("Initialization finish!");
                 }
@@ -2461,6 +2470,9 @@ void Estimator::initPlane()
 //        ③포기 → 원점 폴백(기존 T_seed 유지, 억지 계승 금지)
 void Estimator::captureRebootSeed(double stamp)
 {
+    // [SW1-2155 후속] [INIT-DIAG] 세션끝 — 어떤 이른 return 보다 앞(실패·GAP-RESET·영상 끊김 길 모두 여기를 지남).
+    //   읽기만 한다 — 아래 재료 고르기·시드 값은 그대로.
+    logSessionEndDiag(stamp);
     Vector3d p_session;
     double   yaw_session_rad;
     const char *src;
@@ -2584,6 +2596,77 @@ void Estimator::finalizeRebootSeed()
                 std::atan2(seed_R_(1, 0), seed_R_(0, 0)) * 180.0 / M_PI,
                 d_p.norm(), d_yaw * 180.0 / M_PI, seed_cap_bridge_t_, end_kind, end_t, seed_disc_n_,
                 seed_disc_dyaw_ * 180.0 / M_PI);
+}
+
+// [SW1-2155 후속] [INIT-DIAG] 진단 줄 — 전부 기록만 한다. 추정 상태는 읽기만 하고 바꾸지 않는다.
+//   로그 파일(~/.ros/log)에 남도록 RCLCPP 로 찍는다(기존 printf 'averge acc' 는 화면에만 나와 로봇 로그로 못 쟀다).
+void Estimator::logFirstPoseDiag(
+    double t, const std::vector<pair<double, pair<Eigen::Vector3d, Eigen::Vector3d>>> &imu_vector)
+{
+    ++init_diag_session_;
+    init_diag_first_t_ = t;
+    const init_motion_diag::FirstPoseStats st =
+        init_motion_diag::firstPoseStats(imu_vector, init_diag_first_acc_, G.norm());
+    RCLCPP_INFO(rclcpp::get_logger("vins_init_diag"), "%s",
+                init_motion_diag::firstPoseLine(init_diag_session_, t, st).c_str());
+}
+
+void Estimator::feedInitDiag(double t, const Eigen::Vector3d &acc, const Eigen::Vector3d &gyr)
+{
+    // init 전(INITIAL)에만 모은다 — 평소 주행 중 비용은 이 분기 하나
+    if (solver_flag != INITIAL)
+        return;
+    init_motion_diag_.add(t, acc, gyr, last_wheel_speed_.load() >= bgz_lock::kStillWheelMax);
+}
+
+void Estimator::logInitEndDiag(const char *path)
+{
+    // 창 = 지금 슬라이딩 창의 첫~끝 프레임. IMU 표본 시각과 같은 시계로 맞추려고 td 를 더한다(curTime 과 같은 규약).
+    const double t0 = Headers[0] + td;
+    const double t1 = Headers[frame_count] + td;
+    const char  *gate;
+    if (WARMUP_GATE_STILL_SAMPLES <= 0)
+        gate = "OFF";
+    else
+    {
+        switch (warmup_gate_.verdict())
+        {
+            case warmup_init_gate::Verdict::READY: gate = "READY"; break;
+            case warmup_init_gate::Verdict::FALLBACK: gate = "FALLBACK"; break;
+            default: gate = "WAIT"; break;  // depth 길은 게이트를 거치지 않아 아직 WAIT 일 수 있다
+        }
+    }
+    const double wait_s = (init_diag_first_t_ >= 0.0) ? t1 - init_diag_first_t_ : -1.0;
+    RCLCPP_INFO(rclcpp::get_logger("vins_init_diag"), "%s",
+                init_motion_diag::initEndLine(
+                    init_diag_session_, t1, path, gate, warmup_gate_.stillStreak(),
+                    warmup_gate_.imuCollected(), warmup_gate_.totalSamples(), wait_s,
+                    Bgs[frame_count].norm(), Bas[frame_count].norm(), t0, t1 - t0,
+                    init_motion_diag_.statsBetween(t0, t1), init_motion_diag_.sessionStats())
+                    .c_str());
+    // 세션끝 줄의 기준점 — 정화pose(clean_yaw_·clean_bridge_)와 같은 식·같은 누적기로 잰다
+    init_diag_end_valid_ = true;
+    init_diag_end_yaw_   = Utility::R2ypr(Rs[frame_count]).x() * M_PI / 180.0;
+    init_diag_end_acc_   = seedBridgeYawNow();
+}
+
+void Estimator::logSessionEndDiag(double stamp)
+{
+    init_motion_diag::SessionEndInput in;
+    in.session      = init_diag_session_;
+    in.t            = stamp;
+    in.age_s        = (init_diag_first_t_ >= 0.0) ? stamp - init_diag_first_t_ : -1.0;
+    in.init_done    = init_diag_end_valid_;
+    in.has_clean    = clean_pose_t_ >= 0.0;
+    in.clean_t      = clean_pose_t_;
+    in.init_end_yaw = init_diag_end_yaw_;
+    in.clean_yaw    = clean_yaw_;
+    in.init_end_acc = init_diag_end_acc_;
+    in.clean_acc    = clean_bridge_.gyro_yaw;
+    in.bg           = Bgs[frame_count].norm();
+    in.ba           = Bas[frame_count].norm();
+    RCLCPP_INFO(rclcpp::get_logger("vins_init_diag"), "%s",
+                init_motion_diag::sessionEndLine(in).c_str());
 }
 
 double Estimator::seedBridgeYawNow() const
@@ -4297,6 +4380,7 @@ void Estimator::initFirstIMUPose(
     }
     averAcc = averAcc / n;
     printf("averge acc %f %f %f\n", averAcc.x(), averAcc.y(), averAcc.z());
+    init_diag_first_acc_ = averAcc;  // [SW1-2155 후속] [INIT-DIAG] 첫자세 줄이 같은 값을 쓴다
     Matrix3d R0  = Utility::g2R(averAcc);
     double   yaw = Utility::R2ypr(R0).x();
     R0           = Utility::ypr2R(Eigen::Vector3d{-yaw, 0, 0}) * R0;
