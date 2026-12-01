@@ -238,6 +238,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_all_image_frame_prune test/test_all_image_frame_prune.cpp)
   target_link_libraries(test_all_image_frame_prune vins_lib)
 
+  # [SW1-2155 E-1·E-6] 재시작 뒤 묵은 프레임 버리기(순수 판정 + 실물 Estimator 배선) + 재부팅 원인 문구
+  #   main 을 직접 둔다 — 로그 출력 처리기를 갈아 끼우기 전에 로깅을 먼저 초기화해야 해서
+  ament_add_gtest(test_stale_frame_gate test/test_stale_frame_gate.cpp SKIP_LINKING_MAIN_LIBRARIES)
+  target_link_libraries(test_stale_frame_gate vins_lib)
+
   # [SW1-1880] static init 자세 부여(장부>창 결함) — Estimator 실물 링크 회귀 테스트
   ament_add_gtest(test_static_init_pose_assign test/test_static_init_pose_assign.cpp)
   target_link_libraries(test_static_init_pose_assign vins_lib)

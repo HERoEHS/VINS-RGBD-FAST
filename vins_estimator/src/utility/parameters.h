@@ -286,6 +286,9 @@ extern int    REBOOT_SEED_BRIDGE_ALIGN;
 //   [SW1-1938] 다리 끝을 '새 세션 원점 시각'에 맞춘다(1, 키 없으면 1; ALIGN 1 일 때만 의미).
 //   0=옛 동작(확정 시각까지 — 회전 중 재초기화 때 [원점, 확정] 이중 계산·비운 IMU 미계산).
 extern int    REBOOT_SEED_BRIDGE_ORIGIN;
+//   [SW1-2155 E-1] 재시작 뒤 첫 처리 전, IMU 첫 표본보다 오래된 프레임을 버린다(1, 키 없으면 1).
+//   0=옛 동작(묵은 프레임마다 다음 IMU 표본 하나를 거짓 dt 로 되풀이 적분).
+extern int    STALE_FRAME_DROP;
 
 // ===== 정지 중 발산 가드 (SW1-1866 08-11) =====
 //   failureDetection의 Δp/Δz는 solve 간 델타라 누적 이탈을 원리적으로 못 본다(40m 이탈

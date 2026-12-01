@@ -29,6 +29,8 @@
 #include "../utility/depth_adopt_probe.h"
 #include "../utility/reboot_seed.h"   // [SW1-1936] BridgeSnap·MotionGatedYaw 멤버
 #include "../utility/hf_image_gate.h"
+#include "../utility/fail_cause.h"
+#include "stale_frame_gate.h"
 #include <cstdlib>
 #include "../factor/marginalization_factor.h"
 #include "../factor/pose_local_parameterization.h"
@@ -224,6 +226,10 @@ public:
     double   yaw_guard_last_warn_t_{-1.0e18};
     int      guard_amputate_streak_{0};      // 정화(무이상 solve) 없는 연속 절제 횟수
     bool     guard_escalation_fire_{false};  // 연속 절제 상한 도달 → failureDetection이 조기 재초기화
+    std::string guard_escalation_cause_;     // [SW1-2155 E-6] 위 플래그를 세운 원인 문구(재부팅 줄에 붙임)
+    // [SW1-2155 E-1] 재시작 뒤 버린 묵은 프레임 세기 — 뒷단 스레드 전용. clearState 에서 지우지 않는다
+    //   (버리는 도중 재시작이 또 와도 한 요약으로 이어 센다).
+    stale_frame_gate::DropTally stale_drop_tally_;
 
     // [SW1-1866] 정지 창 누적 변위 가드 상태 — 앵커는 정지 연속 확인 후 래치
     int      still_cum_streak_{0};                    // 연속 정지 확정 solve 수

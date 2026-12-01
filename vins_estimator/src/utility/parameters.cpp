@@ -108,6 +108,7 @@ double STILL_CUM_YAW_MAX_DEG;
 int    USE_REBOOT_POSE_SEED;
 int    REBOOT_SEED_BRIDGE_ALIGN = 1;  // [SW1-1936] 키 부재 시 폴백 — 수정 동작이 기본
 int    REBOOT_SEED_BRIDGE_ORIGIN = 1; // [SW1-1938] 키 부재 시 폴백 — 수정 동작이 기본
+int    STALE_FRAME_DROP = 1;          // [SW1-2155] 키 부재 시 폴백 — 수정 동작이 기본
 
 // ===== 정지 중 발산 가드 (SW1-1866 08-11) — 기본값도 yaml이 정본, 아래는 키 부재 시 폴백 =====
 int    USE_STILL_DRIFT_GUARD = 0;      // 기본 0 = 종전 동작
@@ -874,6 +875,13 @@ void readParameters(rclcpp::Node* node)
     // [SW1-1938] 다리 끝을 새 세션 원점 시각에 — 같은 이유로 조건부 블록 밖(키 부재 시 1 유지)
     if (!fsSettings["reboot_seed_bridge_origin"].empty())
         REBOOT_SEED_BRIDGE_ORIGIN = (int)fsSettings["reboot_seed_bridge_origin"];
+    // [SW1-2155 E-1] 재시작 뒤 묵은 프레임 버리기 — 같은 이유로 조건부 블록 밖. 키가 없으면 1(고친 동작)
+    //   — 다시 읽을 때 앞 값이 남지 않게 매번 정한다.
+    STALE_FRAME_DROP = fsSettings["stale_frame_drop"].empty()
+                           ? 1 : (int)fsSettings["stale_frame_drop"];
+    RCLCPP_INFO(node->get_logger(), "STALE_FRAME_DROP: %d (%s)", STALE_FRAME_DROP,
+                STALE_FRAME_DROP ? "켬 — 새 세션 첫 처리 전 묵은 프레임 버리기"  // ⚠️안내문에 이벤트 판별 문구 금지
+                                 : "끔 — 옛 동작");
 
     // ===== 정지 중 발산 가드 (08-11) =====
     // ⚠️조건부 블록 '밖'에서 로드 — GRAVITY_ALIGN_VEL_THRESH가 use_gravity_align:1일 때만

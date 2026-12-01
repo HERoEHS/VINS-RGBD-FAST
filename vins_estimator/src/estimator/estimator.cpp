@@ -18,9 +18,20 @@
 #include "../utility/bgz_lock.h"
 #include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <string>
 #include <utility>
+
+namespace
+{
+// [SW1-2155] 버리는 데 걸린 벽시계 시간용 — 시스템 시계는 NTP 로 뒤로 갈 수 있어 단조 시계를 쓴다
+double steadyNowS()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
 
 Estimator::Estimator() : f_manager{Rs}
 {
@@ -219,6 +230,7 @@ void Estimator::clearState()
     yaw_guard_last_warn_t_  = -1.0e18;
     guard_amputate_streak_  = 0;
     guard_escalation_fire_  = false;
+    guard_escalation_cause_.clear();
     still_cum_streak_       = 0;
     still_cum_valid_        = false;
     still_cum_anchor_       = Vector3d::Zero();
@@ -417,6 +429,57 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
 {
     ROS_DEBUG("new image coming ------------------------------------------");
     ROS_DEBUG("Adding feature points %lu", image.size());
+    // [SW1-2155 E-1] 재시작 뒤 묵은 프레임 버리기 — 새 세션의 첫 처리 전에만, 특징을 넣기 전에 판정한다.
+    //   여기서 반환하면 f_manager·Headers·frame_count·prevTime·시드 원점 어디에도 흔적이 남지 않는다.
+    //   첫 처리 뒤(initFirstPoseFlag 참)에는 판정하지 않는다 — 평소 동작은 그대로.
+    if (STALE_FRAME_DROP && USE_IMU && !initFirstPoseFlag)
+    {
+        // 지금 IMU 대기의 curTime 과 같은 값(헤더 + td)
+        const double               frame_t  = rclcpp::Time(header.stamp).seconds() + td;
+        double                     oldest_t = 0.0;
+        stale_frame_gate::Decision verdict  = stale_frame_gate::Decision::kWaitImu;
+        while (true)
+        {
+            bool imu_empty = true;
+            {
+                std::lock_guard<std::mutex> lock(m_imu);
+                imu_empty = imu_buf.empty();
+                if (!imu_empty)
+                    oldest_t = imu_buf.front().first;
+            }
+            verdict = stale_frame_gate::decide(true, initFirstPoseFlag, imu_empty, frame_t, oldest_t);
+            if (verdict != stale_frame_gate::Decision::kWaitImu)
+                break;
+            // 아래 IMU 대기와 같은 탈출 — 재시작 요청이면 이 프레임은 버리고 반환
+            if (reset_request_.load())
+            {
+                ROS_WARN("[IMU-GAP] 재시작 요청 수신 — 프레임 %.3f 처리 중단", frame_t);
+                return;
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(stale_frame_gate::kWaitImuSleepMs));
+        }
+        if (verdict == stale_frame_gate::Decision::kDrop)
+        {
+            stale_drop_tally_.add(frame_t, oldest_t, steadyNowS());
+            static rclcpp::Clock stale_clk;
+            RCLCPP_WARN_THROTTLE(rclcpp::get_logger("vins_reset"), stale_clk,
+                                 stale_frame_gate::kDropWarnThrottleMs,
+                                 "[STALE-DROP] 버리는 중 %d장, IMU 첫 표본보다 최대 %.3f s 앞",
+                                 stale_drop_tally_.count(), stale_drop_tally_.maxLagS());
+            return;
+        }
+        if (stale_drop_tally_.hasDrops())
+        {
+            RCLCPP_WARN(rclcpp::get_logger("vins_reset"),
+                        "[STALE-DROP] 재시작 뒤 IMU 보다 오래된 프레임 %d장 버림 (프레임 시각 "
+                        "%.3f~%.3f, IMU 첫 표본보다 최대 %.3f s 앞) (버리는 데 %.2f s)",
+                        stale_drop_tally_.count(), stale_drop_tally_.firstFrameT(),
+                        stale_drop_tally_.lastFrameT(), stale_drop_tally_.maxLagS(),
+                        stale_drop_tally_.drainWallS(steadyNowS()));
+            stale_drop_tally_.reset();
+        }
+    }
     // FeaturePerFrame
     // FeaturePerId
     // feature
@@ -471,8 +534,9 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
             else
                 dt = imu_vector[i].first - imu_vector[i - 1].first;
             processIMU(dt, imu_vector[i].second.first, imu_vector[i].second.second);
-            // [SW1-1938] 다리 누적기(표본 시각 기준) — 재부팅 직후 VINS 는 IMU 가 없는 프레임에서
-            //   첫 새 표본을 거짓 dt 로 되풀이 적분하는데, 누적기는 표본 시각이 앞설 때만 더해 한 번만 센다.
+            // [SW1-1938] 다리 누적기(표본 시각 기준) — 표본 시각이 앞설 때만 더해 같은 표본을 한 번만 센다.
+            //   재부팅 직후 IMU 보다 오래된 프레임은 [SW1-2155] 이 버리지만, 스위치 0(stale_frame_drop)이면
+            //   그 프레임들이 첫 새 표본을 거짓 dt 로 되풀이 적분하므로 이 방어가 여전히 필요하다.
             seed_timed_yaw_.add(imu_vector[i].first, imu_vector[i].second.second,
                                 last_wheel_speed_.load() >= bgz_lock::kStillWheelMax, seed_bias_z_);
         }
@@ -710,7 +774,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
 
         if (failureDetection())
         {
-            ROS_WARN("failure detection!");
+            RCLCPP_WARN(rclcpp::get_logger("vins_failure"), "failure detection!");
             failure_occur = true;
             // [reboot-pose-seed] clearState 전에 시드 캡처 — 순서가 성립 조건
             //   (앵커·정화 pose 등 재료가 clearState에서 지워지기 전 마지막 지점)
@@ -718,7 +782,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                 captureRebootSeed(Headers[frame_count]);
             clearState();
             setParameter();
-            ROS_WARN("system reboot!");
+            RCLCPP_WARN(rclcpp::get_logger("vins_failure"), "system reboot!");
             return;
         }
 
@@ -1603,7 +1667,9 @@ void Estimator::gaugeSlideGuard()
             if (!guard_escalation_fire_ &&
                 yaw_slide_guard::escalationReached(guard_amputate_streak_, GUARD_ESCALATION_MAX))
             {
-                guard_escalation_fire_ = true;
+                guard_escalation_fire_  = true;
+                guard_escalation_cause_ = fail_cause::guardEscalationCause(
+                    fail_cause::GuardKind::kGaugeNonrigid, guard_amputate_streak_);
                 RCLCPP_WARN(rclcpp::get_logger("vins_gauge_guard"),
                             "[GAUGE-GUARD] t=%.3f 정화 없는 연속 절제 %d회 — 절제로 못 끊는 "
                             "오염 → 조기 재초기화 요청", stamp_now, guard_amputate_streak_);
@@ -1967,7 +2033,9 @@ void Estimator::gaugeSlideGuard()
             if (have_win && !body_moving &&
                 still_drift_guard::shouldFire(still_drift_consec_, STILL_DRIFT_CONSEC))
             {
-                guard_escalation_fire_ = true;
+                guard_escalation_fire_  = true;
+                guard_escalation_cause_ = fail_cause::guardEscalationCause(
+                    fail_cause::GuardKind::kStillDrift, still_drift_consec_);
                 RCLCPP_WARN(rclcpp::get_logger("vins_gauge_guard"),
                             "[STILL-DRIFT] t=%.3f 정지 확정인데 VINS가 %.3fs 창에서 %.3fm "
                             "이동(연속 %d회, 상한 %.3fm) — 클램프로 못 끊는 폭주 → "
@@ -2066,7 +2134,9 @@ void Estimator::gaugeSlideGuard()
                         yaw_slide_guard::escalationReached(guard_amputate_streak_,
                                                            GUARD_ESCALATION_MAX))
                     {
-                        guard_escalation_fire_ = true;
+                        guard_escalation_fire_  = true;
+                        guard_escalation_cause_ = fail_cause::guardEscalationCause(
+                            fail_cause::GuardKind::kGaugePersist, guard_amputate_streak_);
                         RCLCPP_WARN(rclcpp::get_logger("vins_gauge_guard"),
                                     "[GAUGE-GUARD] t=%.3f 정화 없는 연속 절제 %d회 — 절제로 "
                                     "못 끊는 오염 → 조기 재초기화 요청",
@@ -2613,13 +2683,17 @@ void Estimator::snapshotOutputAnchor()
 
 bool Estimator::failureDetection()
 {
+    // [SW1-2155 E-6] [FAIL-CAUSE] 줄의 t= — 이 프레임 시각(헤더 + td). 분석 도구가 벽시계 − t 로
+    //   재부팅 순간의 처리 지연을 읽는다(태그 바로 뒤 't=' 형식).
+    const double t_frame = Headers[frame_count] + td;
     // [SW1-1866 07-31] 가드 에스컬레이션 — 정화 없는 연속 prior 절제 상한 도달.
     //   절제로 못 끊는 오염의 결말은 어차피 reboot(실기 2건: 11~13m 폭주 후 big
     //   translation)이므로, 폭주가 발행되기 전에 같은 결말을 앞당긴다.
     if (guard_escalation_fire_)
     {
-        ROS_INFO(" guard escalation: prior amputation x%d without recovery",
-                 GUARD_ESCALATION_MAX);
+        // [SW1-2155 E-6] 원인을 붙여 남긴다 — 고정 문구로는 STILL-DRIFT 재부팅도 '절제 N회'로 보였다
+        RCLCPP_WARN(rclcpp::get_logger("vins_failure"), "[FAIL-CAUSE] t=%.3f %s", t_frame,
+                    fail_cause::guardEscalationLine(guard_escalation_cause_).c_str());
         return true;
     }
     // [SW1-1866 08-10 R3] 아래 조건은 로그만 남기고 발동하지 않는다(원본 VINS부터 주석 처리).
@@ -2633,12 +2707,16 @@ bool Estimator::failureDetection()
     }
     if (Bas[WINDOW_SIZE].norm() > FAILURE_BA_MAX)
     {
-        ROS_INFO(" big IMU acc bias estimation %f", Bas[WINDOW_SIZE].norm());
+        RCLCPP_WARN(rclcpp::get_logger("vins_failure"),
+                    "[FAIL-CAUSE] t=%.3f big IMU acc bias estimation |ba|=%.4f > 문턱 %.4f",
+                    t_frame, Bas[WINDOW_SIZE].norm(), FAILURE_BA_MAX);
         return true;
     }
     if (Bgs[WINDOW_SIZE].norm() > FAILURE_BG_MAX)
     {
-        ROS_INFO(" big IMU gyr bias estimation %f", Bgs[WINDOW_SIZE].norm());
+        RCLCPP_WARN(rclcpp::get_logger("vins_failure"),
+                    "[FAIL-CAUSE] t=%.3f big IMU gyr bias estimation |bg|=%.4f > 문턱 %.4f",
+                    t_frame, Bgs[WINDOW_SIZE].norm(), FAILURE_BG_MAX);
         return true;
     }
     /*
@@ -2655,12 +2733,16 @@ bool Estimator::failureDetection()
     Vector3d tmp_P = Ps[WINDOW_SIZE];
     if ((tmp_P - last_P).norm() > FAILURE_DP_MAX)
     {
-        ROS_INFO(" big translation");
+        RCLCPP_WARN(rclcpp::get_logger("vins_failure"),
+                    "[FAIL-CAUSE] t=%.3f big translation |dp|=%.3f m > 문턱 %.3f m", t_frame,
+                    (tmp_P - last_P).norm(), FAILURE_DP_MAX);
         return true;
     }
     if (abs(tmp_P.z() - last_P.z()) > FAILURE_DZ_MAX)
     {
-        ROS_INFO(" big z translation");
+        RCLCPP_WARN(rclcpp::get_logger("vins_failure"),
+                    "[FAIL-CAUSE] t=%.3f big z translation |dz|=%.3f m > 문턱 %.3f m", t_frame,
+                    std::abs(tmp_P.z() - last_P.z()), FAILURE_DZ_MAX);
         return true;
     }
     Matrix3d    tmp_R   = Rs[WINDOW_SIZE];

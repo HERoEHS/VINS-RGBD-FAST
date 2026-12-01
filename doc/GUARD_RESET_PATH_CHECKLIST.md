@@ -109,6 +109,37 @@
 점검 시 주의: 코드 상태 주장 전 반드시 현재 코드를 확인한다
 (과거 세션 기록·이 문서의 표는 stale할 수 있다).
 
+## [SW1-2155 E-1] 재시작 뒤 묵은 프레임 버리기 (2026-12-01)
+
+- **결함**: 재시작은 IMU·휠 버퍼를 비우지만, 뒷단이 밀려 쌓인 프레임(노드 `img_buf` → 트래커 →
+  `feature_buf`)은 남는다. 그 프레임들은 남은 IMU 첫 표본보다 오래돼 `getIMUInterval` 이 '다음 표본
+  1개'를 되풀이 돌려주고, 묵은 프레임마다 거짓 dt 로 적분했다(휠도 같다). 11-30 실기 #3: 밀림 4.7 s 때
+  재부팅 → 묵은 프레임 약 43장 → 22 km 발산.
+- **수정**: `Estimator::processImage` 맨 앞(`addFeatureCheckParallax` 전)에서
+  `stale_frame_drop && USE_IMU && !initFirstPoseFlag` 일 때만 판정한다(순수 판정
+  `src/estimator/stale_frame_gate.h`). 프레임 시각(헤더 + td) < `imu_buf` 맨 앞 표본 시각이면 버리고
+  반환 — f_manager·Headers·frame_count·prevTime·prevTime_wheel·시드 원점 어디에도 흔적이 없다.
+  IMU 가 비어 있으면 2 ms 쉬며 기다리고, 그동안 재시작 요청이 오면 기존 IMU 대기처럼 반환한다.
+  `initFirstPoseFlag` 는 각 clearState ~ 다음 첫 처리 동안만 거짓이라, 평소 처리에는 손대지 않는다.
+- **세 재시작 길 모두 걸린다**: 실패 재부팅(`failureDetection` → clearState), GAP-RESET
+  (`consumeResetRequest`), image discontinue — 셋 다 clearState 로 `initFirstPoseFlag` 를 내리기 때문.
+- **로그**(로거 `vins_reset`): 버리는 중 `[STALE-DROP] 버리는 중 N장 …`(2 s 에 한 번), 첫 처리 때 버린
+  장수 ≥ 1 이면 요약 한 줄 `[STALE-DROP] 재시작 뒤 IMU 보다 오래된 프레임 N장 버림 (프레임 시각 a~b, IMU
+  첫 표본보다 최대 c s 앞) (버리는 데 d s)`. 버리는 도중 재시작이 또 와도 이어 센다(세기는 clearState 에서
+  지우지 않음).
+- **스위치**: `vio_edie.yaml` 의 `stale_frame_drop`(1 = 버림, 0 = 옛 동작, 키가 없으면 1). 같은 바이너리로
+  A/B 하고 로봇에서 빌드 없이 되돌린다.
+- **판정이 휠 버퍼 맨 앞은 보지 않는다**: 첫 처리 프레임(frame_count 0)은 IMU·휠 모두 사전적분에
+  넣지 않으므로(`processIMU`·`processWheel` 의 `frame_count != 0` 조건) 첫 프레임의 휠 lookahead 는 해가 없다.
+- **시험**: gtest `test_stale_frame_gate`(판정 표·세기·원인 문구 + 실물 Estimator 배선: 묵은 프레임이
+  흔적 없이 버려지는지, 버리는 도중 clearState 가 와도 이어 세는지, 첫 새 프레임의 원점 시각, 스위치 0 옛 동작,
+  IMU 대기 중 재시작 요청 탈출).
+- **범위 밖으로 남는 같은 결함(후속 이슈)**:
+  - 평소 IMU 끊김이 재시작 문턱(`imu_gap_max_s`, 1.0 s) 미만이면 재시작 없이 lookahead 되풀이가 일어난다
+    (거짓 시간 ≈ 끊김²/0.2 s).
+  - 휠 끊김: `wheel_gap_max_s` 0 이면 재시작이 없고, 휠 대기가 `m_backend` 를 쥔 채 밀린다.
+  - 근본 수정 후보: lookahead 표본이 1개뿐이면 dt = curTime − prevTime 으로 적분.
+
 ## 출처
 
 - EDIE: 커밋 `179807f`(정화 판정 cum_hit 제외), z 래칫 가드 앵커 계승(미커밋 워킹트리,
