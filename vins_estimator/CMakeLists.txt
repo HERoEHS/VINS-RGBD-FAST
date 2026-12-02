@@ -243,6 +243,10 @@ if(BUILD_TESTING)
   ament_add_gtest(test_stale_frame_gate test/test_stale_frame_gate.cpp SKIP_LINKING_MAIN_LIBRARIES)
   target_link_libraries(test_stale_frame_gate vins_lib)
 
+  # [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값 — 버퍼 단위 + 실물 Estimator 배선(정지 경보·게이트·시드 깃발·z 앵커)
+  ament_add_gtest(test_frame_time_wheel test/test_frame_time_wheel.cpp SKIP_LINKING_MAIN_LIBRARIES)
+  target_link_libraries(test_frame_time_wheel vins_lib)
+
   # [SW1-2155 후속] [INIT-DIAG] init 진단 줄 — 순수 누적기·형식 + 실물 Estimator 배선(세션 경계·INITIAL 한정)
   ament_add_gtest(test_init_motion_diag test/test_init_motion_diag.cpp SKIP_LINKING_MAIN_LIBRARIES)
   target_link_libraries(test_init_motion_diag vins_lib)

@@ -27,6 +27,7 @@
 #include "../utility/bgz_lock.h"
 #include "../utility/warmup_init_gate.h"
 #include "../utility/init_motion_diag.h"  // [SW1-2155 후속] [INIT-DIAG] 진단 줄
+#include "../utility/frame_time_wheel.h"  // [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값
 #include "../utility/depth_adopt_probe.h"
 #include "../utility/reboot_seed.h"   // [SW1-1936] BridgeSnap·MotionGatedYaw 멤버
 #include "../utility/hf_image_gate.h"
@@ -117,6 +118,13 @@ public:
         double t, const std::vector<pair<double, pair<Eigen::Vector3d, Eigen::Vector3d>>> &imu_vector);
     void logInitEndDiag(const char *path);
     void feedInitDiag(double t, const Eigen::Vector3d &acc, const Eigen::Vector3d &gyr);
+    // [SW1-2155 고칠 방법 3] IMU 표본 시각 t_imu 의 바퀴 속도(max(|v|,|ω|)). 비트가 꺼져 있으면 '지금' 값
+    //   last_wheel_speed_ 그대로, 켜져 있으면 버퍼에서 꺼내고 못 찾으면 '지금' 값으로 물러선다.
+    double wheelSpeedAt(double t_imu, int bit);
+    // z 앵커 계승 판정에 쓰는 '앵커 뒤 바퀴 병진 있음' — 비트 8 이고 바퀴를 받아 본 적 있으면 프레임 시각 깃발
+    bool zAnchorWheelMoved() const;
+    // 비트 8: 직전 처리 프레임 ~ 이 프레임(바퀴 시각 cur_fw) 사이 바퀴 병진을 물어 프레임 시각 깃발을 세운다
+    void updateZAnchorFrameWheel(double cur_fw);
     void logSessionEndDiag(double stamp);  // 재부팅 캡처 직전 — 세션 안 방향 흐름(읽기만)
     // 발행단 합성: published = T_seed ∘ session (seed_active_ 아니면 무변경)
     void seedTransform(Eigen::Vector3d &p, Eigen::Matrix3d &R) const;
@@ -368,6 +376,16 @@ public:
     double             bgz_rest_t_{0.0};         // 실측 표본용 dt 누적 의사시간(processIMU)
     std::atomic<double> last_wheel_speed_{0.0};  // 최근 휠 twist 크기 — 준정지(느린 잔여
                                                  // 회전) 오인 방지용 정지 판별자(inputWheel 갱신)
+    // [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값(설계 fix_frame_wheel/DESIGN.md). 버퍼는 바퀴 콜백이 넣고
+    //   clearState 에서 비우지 않는다(추정기 바깥의 연속 기록). 나머지는 판정용 상태.
+    frame_time_wheel::FrameTimeWheel frame_wheel_;
+    double cur_imu_t_{-1.0};                 // processIMU 가 지금 처리하는 IMU 표본 시각(processImage 루프가 세움)
+    bool   z_anchor_wheel_moved_ft_{false};  // 프레임 시각 기준 '앵커 뒤 바퀴 병진 있음'(비트 8)
+    double ft_prev_frame_wheel_t_{-1.0};     // 직전 처리 프레임의 바퀴 시각(헤더 + td − td_wheel), <0 = 없음
+    long   ft_speed_miss_cnt_{0};            // IMU 시각 바퀴 못 찾아 '지금' 값을 쓴 횟수
+    double ft_speed_miss_warn_t_{-1.0e18};   // 그 경고를 마지막으로 낸 센서 시각(분당 한 번)
+    long   ft_still_skip_cnt_{0};            // 정지 경보를 쉰 횟수(프레임 시각 바퀴 없음)
+    double ft_still_skip_warn_t_{-1.0e18};
     double             bgz_locked_val_{0.0};     // 현재 잠긴 값 (재잠금 괴리 판정 기준)
     double             bgz_last_relock_t_{-1.0e18};  // 마지막 재잠금 시각 (쿨다운)
 

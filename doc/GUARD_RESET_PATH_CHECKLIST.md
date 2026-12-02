@@ -140,6 +140,54 @@
   - 휠 끊김: `wheel_gap_max_s` 0 이면 재시작이 없고, 휠 대기가 `m_backend` 를 쥔 채 밀린다.
   - 근본 수정 후보: lookahead 표본이 1개뿐이면 dt = curTime − prevTime 으로 적분.
 
+## [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값 (2026-12-02)
+
+- **결함**: VINS 는 처리가 밀리면(11-30 최대 21.3 s, 12-02 재생 5~20 s) 몇 초 전 프레임을 지금 처리한다. 그런데 바퀴 값은
+  도착할 때마다 덮어쓰는 '지금' 값 하나뿐(`last_wheel_speed_`·`latest_wheel_*`·`z_anchor_wheel_moved_`)이라, 프레임·IMU
+  시각 판정에 몇 초 뒤의 바퀴가 섞였다.
+  - STILL-DRIFT 지속 정지 판정: 밀린 '직진 뒤 멈춤'을 정지로 보고 거짓 경보 → 재부팅(11-30 #2, 재생 38.76 s 5건).
+  - z 앵커 계승 깃발: 도착 때 세우고 래치 때 지워서, [직전 래치 프레임, 그 래치 처리 순간] 사이 병진이 사라져 옛 앵커를
+    잘못 계승 → CUM-GUARD 가 실제 이동을 되돌림 → STILL-DRIFT 재부팅(재생 18건 중 13건).
+  - 워밍업 게이트·Bg_z 잠금 정지 판정·시드 다리 누적기 깃발·[INIT-DIAG] 바퀴 칸도 같은 꼴.
+- **수정**: 바퀴 odom 을 헤더 시각과 함께 쌓는 버퍼 `src/utility/frame_time_wheel.h`(보관 90 s, yaw unwrap, 질의 결과
+  kOk/kHold/kMiss, 내부 mutex 하나)를 두고, 바퀴 콜백이 `inputWheel` 전에 넣는다(시계 역행 기준 다시 잡기·WHEEL 틈
+  재시작이면 지운 뒤 — `pushAfterGate`). 판정은 그 시각의 값을 꺼낸다. 바퀴 질의 시각 = IMU 시계 − td_wheel.
+  - 이상값: 질의 시각이 NaN 이면 kMiss(버퍼 밖을 읽지 않음), 넣는 시각이 유한하지 않으면 버린다. yaw 가 NaN 인 표본은
+    그 표본만 NaN 으로 넣고 이어 세기(unwrap) 기준은 그대로 둔다 — 하나 때문에 정지 경보가 영구히 꺼지지 않게.
+- **스위치**: `vio_edie.yaml` 의 `wheel_frame_time`(비트, **키가 없으면 0 = 옛 동작**). 1 정지 경보 · 2 워밍업 게이트·Bg_z
+  잠금·[INIT-DIAG] 바퀴 칸 · 4 시드 누적기 깃발 · 8 z 앵커 계승, 15 = 전부. 기동 줄 `WHEEL_FRAME_TIME: n (…)`.
+  - 비트 0 이면 판정 값·식·로그가 옛 길 글자 그대로다(버퍼에 넣기는 하지만 읽지 않는다).
+  - 게이트·잠금·시드 깃발·진단(`wheelSpeedAt`)은 못 찾으면 '지금' 값으로 물러선다(영원한 WAIT 없음). 정지 경보는 그
+    프레임을 쉰다. z 앵커는 '움직였음'(신규 앵커)으로 본다. 바퀴를 한 번도 받지 못한 설정은 옛 깃발을 따른다.
+- **로그**: `[WHEEL-FT] IMU 시각 바퀴 없음 — 지금 값 씀 (누적 n)`, `[WHEEL-FT] 정지 경보 쉼 — 프레임 시각 바퀴 없음 (누적 n)`
+  (둘 다 센서 시각 기준 분당 한 번 — 재생 배속과 무관, 시계가 뒤로 가도 숨지 않게 시각 차의 절댓값으로 잰다).
+  IMU 쪽 '누적 n' 은 IMU 표본 수가 아니라 지금 값으로 물러선 **질의 수**다 — 표본 하나에 켜진 비트에 따라 최대 5번
+  묻는다(비트 2: 게이트·Bg_z·[INIT-DIAG], 비트 4: 시드 누적기 둘). 비트 1 이면 `[STILL-DRIFT]`·`[STILL-DRIFT-SKIP-OVER]` 줄 끝에
+  ` 프레임바퀴창=…mm/…° 밀림=…s`(판정 창의 바퀴 변위·회전, 밀림 = 버퍼 마지막 바퀴 시각 − 프레임 바퀴 시각). 줄 앞쪽은
+  그대로다. 쉼 줄에는 `[STILL-DRIFT]` 태그를 쓰지 않는다(분석 스크립트가 그 태그 든 줄을 발동으로 센다).
+- **체크리스트 답(Q1~Q7)**
+  - Q1 누적 상태: `still_drift_hist_`, `still_drift_consec_`, 새 `z_anchor_wheel_moved_ft_`, 직전 프레임 바퀴 시각
+    `ft_prev_frame_wheel_t_`, 버퍼 자체.
+  - Q2 리셋 경로: kMiss 때 consec 0·이력 안 넣음(쉼), clearState(기존 + 새 깃발 false·직전 시각 비움), REBASE·틈 재시작
+    `clear()`, 래치 때 두 깃발 지움, 버퍼 보관 시간 지우기.
+  - Q3 병리 중 리셋: 병리 = 정지인데 VINS 가 흐름. '쉼'(kMiss)은 바퀴 버퍼 상태(기동·시계 역행·틈·밀림 > 90 s)로만
+    생기고 VINS 흐름과 독립이라, 흐름이 쉼을 일으킬 수 없다. 단 밀림 > 90 s 동안은 가드가 계속 쉰다(그 전에 다리 이력
+    30 s 한계가 먼저 온다).
+  - Q4 독립성: 깃발·쉼 조건은 바퀴 odom(외부 센서)만 본다 — 가드 개입(CUM 환원·재부팅)의 부산물과 독립. 기존 구조의
+    Q4 꼴(STILL-DRIFT 가 CUM 환원을 VINS 이동으로 셈)은 남는다(후속 후보).
+  - Q5 세션 경계: 버퍼는 clearState 를 넘어 유지한다(추정기 바깥의 연속 기록, 의도). 새 깃발은 `anchor_history_valid_ =
+    false` 가 선행 게이트라 낡은 값이 읽히지 않는다.
+  - Q6 저장소 수명: 버퍼 90 s ≥ 최대 밀림 21.3 s 의 4배. z 앵커 깃발은 프레임마다 직전 프레임~이 프레임만 이어 물어서
+    앵커 나이와 무관하다.
+  - Q7 최악 조합: gtest `FtwWiring.LaggedAnchorMissIsMovedAndNoWheelFollowsOldFlag`('밀림 꼴 앵커' + kMiss 구간).
+- **잠금 순서**: m_backend → m_imu → 버퍼 mutex(clearState 가 m_imu 를 쥔 채 버린 표본의 바퀴를 묻는다). 버퍼 mutex 를 쥔
+  채 다른 잠금을 잡는 곳은 없다.
+- **시험**: gtest `test_frame_time_wheel`(버퍼: 보간·unwrap·kHold/kMiss·보관·같은/작은 t 버림·clear·`everPushed`·
+  `maxLinIn`·`pushAfterGate` / 배선: 밀림 꼴 정지 경보, 거울 꼴, kMiss 쉼, kHold, ±π, 게이트 두 방향과 kMiss, [INIT-DIAG]
+  칸, 시드 깃발, clearState 버린 표본, 밀림 꼴 앵커·kMiss·바퀴 없음, 비트 0 동일성).
+- **남는 것(범위 밖)**: 시드 다리 병진·앵커 바퀴 스냅샷(`seed_wheel_hist_`·`anchor_bridge_` 등), 계승 판정의 다리각,
+  표시 앵커, 게이트의 다리 입력. 밀림을 되돌리던 거짓 재부팅이 사라지면 밀림이 길어질 수 있다(E-2 미구현).
+
 ## 출처
 
 - EDIE: 커밋 `179807f`(정화 판정 cum_hit 제외), z 래칫 가드 앵커 계승(미커밋 워킹트리,

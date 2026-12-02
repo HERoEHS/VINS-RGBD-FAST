@@ -109,6 +109,7 @@ int    USE_REBOOT_POSE_SEED;
 int    REBOOT_SEED_BRIDGE_ALIGN = 1;  // [SW1-1936] 키 부재 시 폴백 — 수정 동작이 기본
 int    REBOOT_SEED_BRIDGE_ORIGIN = 1; // [SW1-1938] 키 부재 시 폴백 — 수정 동작이 기본
 int    STALE_FRAME_DROP = 1;          // [SW1-2155] 키 부재 시 폴백 — 수정 동작이 기본
+int    WHEEL_FRAME_TIME = 0;          // [SW1-2155 고칠 방법 3] 키 부재 시 0 — 켤 값·범위는 사용자 결정
 
 // ===== 정지 중 발산 가드 (SW1-1866 08-11) — 기본값도 yaml이 정본, 아래는 키 부재 시 폴백 =====
 int    USE_STILL_DRIFT_GUARD = 0;      // 기본 0 = 종전 동작
@@ -882,6 +883,11 @@ void readParameters(rclcpp::Node* node)
     RCLCPP_INFO(node->get_logger(), "STALE_FRAME_DROP: %d (%s)", STALE_FRAME_DROP,
                 STALE_FRAME_DROP ? "켬 — 새 세션 첫 처리 전 묵은 프레임 버리기"  // ⚠️안내문에 이벤트 판별 문구 금지
                                  : "끔 — 옛 동작");
+    // [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값 — 같은 이유로 조건부 블록 밖, 매번 정한다(키가 없으면 0)
+    WHEEL_FRAME_TIME = fsSettings["wheel_frame_time"].empty() ? 0 : (int)fsSettings["wheel_frame_time"];
+    RCLCPP_INFO(node->get_logger(),
+                "WHEEL_FRAME_TIME: %d (1 정지 경보 · 2 게이트·Bg_z·진단 · 4 시드 깃발 · 8 z 앵커 계승; 0 = 옛 동작)",
+                WHEEL_FRAME_TIME);
 
     // ===== 정지 중 발산 가드 (08-11) =====
     // ⚠️조건부 블록 '밖'에서 로드 — GRAVITY_ALIGN_VEL_THRESH가 use_gravity_align:1일 때만

@@ -289,6 +289,10 @@ extern int    REBOOT_SEED_BRIDGE_ORIGIN;
 //   [SW1-2155 E-1] 재시작 뒤 첫 처리 전, IMU 첫 표본보다 오래된 프레임을 버린다(1, 키 없으면 1).
 //   0=옛 동작(묵은 프레임마다 다음 IMU 표본 하나를 거짓 dt 로 되풀이 적분).
 extern int    STALE_FRAME_DROP;
+//   [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값 쓰기 — 비트 스위치(키가 없으면 0 = 옛 동작).
+//   1 정지 경보 · 2 워밍업 게이트·Bg_z 잠금·[INIT-DIAG] 바퀴 칸 · 4 시드 누적기 깃발 · 8 z 앵커 계승.
+//   비트 이름은 frame_time_wheel.h kBit*.
+extern int    WHEEL_FRAME_TIME;
 
 // ===== 정지 중 발산 가드 (SW1-1866 08-11) =====
 //   failureDetection의 Δp/Δz는 solve 간 델타라 누적 이탈을 원리적으로 못 본다(40m 이탈

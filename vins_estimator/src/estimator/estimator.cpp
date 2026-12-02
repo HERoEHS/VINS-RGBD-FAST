@@ -19,6 +19,7 @@
 #include <Eigen/src/Core/Matrix.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>  // snprintf — [STILL-DRIFT] 프레임 바퀴 꼬리
 #include <iterator>
 #include <string>
 #include <utility>
@@ -113,8 +114,12 @@ void Estimator::clearState()
     {
         if (feed_disc && imu_buf.front().first > seed_timed_yaw_.lastT())
         {
+            // [SW1-2155 고칠 방법 3] 비트 4 면 그 표본 시각의 바퀴 — m_imu 를 쥔 채 버퍼 mutex 를 잡는다
+            //   (잠금 순서 m_backend → m_imu → 버퍼, 거꾸로 잡는 곳 없음)
             seed_timed_yaw_.add(imu_buf.front().first, imu_buf.front().second.second,
-                                last_wheel_speed_.load() >= bgz_lock::kStillWheelMax, seed_bias_z_);
+                                wheelSpeedAt(imu_buf.front().first, frame_time_wheel::kBitSeedFlag) >=
+                                    bgz_lock::kStillWheelMax,
+                                seed_bias_z_);
             ++disc_n;
         }
         imu_buf.pop();
@@ -240,6 +245,9 @@ void Estimator::clearState()
     anchor_history_valid_   = false;
     anchor_net_yaw_rad_     = 0.0;
     z_anchor_wheel_moved_   = false;
+    // [SW1-2155 고칠 방법 3] 새 세션 첫 래치의 진단 wheel_mv 가 옛 세션 값을 찍지 않게. 바퀴 버퍼는 비우지 않는다.
+    z_anchor_wheel_moved_ft_ = false;
+    ft_prev_frame_wheel_t_   = -1.0;
     still_cum_z_last_warn_t_ = -1.0e18;
     still_cum_yaw_anchor_deg_  = 0.0;
     still_cum_yaw_raw_net_rad_ = 0.0;
@@ -354,13 +362,16 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
         // [SW1-1936] 다리 yaw(새 방식) — 운동 구간만 적분(원시 자이로·휠만 보고 VINS 상태는
         //   안 봄). 앵커가 몇 분 묵어도 유휴 동안의 bias 누적이 다리에 섞이지 않는다.
         seed_motion_yaw_.add(dt, angular_velocity,
-                             last_wheel_speed_.load() >= bgz_lock::kStillWheelMax, seed_bias_z_);
+                             wheelSpeedAt(cur_imu_t_, frame_time_wheel::kBitSeedFlag) >=
+                                 bgz_lock::kStillWheelMax,
+                             seed_bias_z_);
     }
 
     // [SW1-1866] 워밍업 게이트 표본 공급 — IMU 표본 1개당 1회(게이트 계약).
     //   입력은 기존 판정 재사용(R4): 휠 정지 atomic + 다리 이벤트 게이트 활성 여부.
     //   READY 도달 후에는 게이트 내부에서 no-op이라 상시 호출해도 비용 없음.
-    warmup_gate_.onSample(last_wheel_speed_.load() < bgz_lock::kStillWheelMax,
+    //   [SW1-2155 고칠 방법 3] 비트 2 면 휠 정지는 이 IMU 표본 시각의 바퀴로 본다(밀린 채 처리해도 같은 순간끼리).
+    warmup_gate_.onSample(wheelSpeedAt(cur_imu_t_, frame_time_wheel::kBitGate) < bgz_lock::kStillWheelMax,
                           !leg_gate_active_now_.load());
 
     if (USE_BGZ_LOCK && solver_flag == SolverFlag::NON_LINEAR)
@@ -371,7 +382,7 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
         const bool still_now =
             (angular_velocity - Bgs[frame_count]).norm() < bgz_lock::kStillGyrRadps &&
             Vs[frame_count].norm() < bgz_lock::kStillVelMps &&
-            last_wheel_speed_.load() < bgz_lock::kStillWheelMax;
+            wheelSpeedAt(cur_imu_t_, frame_time_wheel::kBitGate) < bgz_lock::kStillWheelMax;
         // 보관 창은 재잠금 창(10s) 기준 — 초기 잠금은 ready/median(2s)로 접미 판독
         bgz_rest_.update(bgz_rest_t_, angular_velocity.z(), still_now, BGZ_RELOCK_WIN_SEC);
         // [SW1-1936] 다리용 z bias 스냅샷 — bgz_rest_ 는 정지가 한 번 깨지면 비워지고
@@ -538,12 +549,15 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                 dt = curTime - imu_vector[i - 1].first;
             else
                 dt = imu_vector[i].first - imu_vector[i - 1].first;
+            cur_imu_t_ = imu_vector[i].first;  // [SW1-2155 고칠 방법 3] processIMU 가 표본 시각 바퀴를 묻게
             processIMU(dt, imu_vector[i].second.first, imu_vector[i].second.second);
             // [SW1-1938] 다리 누적기(표본 시각 기준) — 표본 시각이 앞설 때만 더해 같은 표본을 한 번만 센다.
             //   재부팅 직후 IMU 보다 오래된 프레임은 [SW1-2155] 이 버리지만, 스위치 0(stale_frame_drop)이면
             //   그 프레임들이 첫 새 표본을 거짓 dt 로 되풀이 적분하므로 이 방어가 여전히 필요하다.
             seed_timed_yaw_.add(imu_vector[i].first, imu_vector[i].second.second,
-                                last_wheel_speed_.load() >= bgz_lock::kStillWheelMax, seed_bias_z_);
+                                wheelSpeedAt(imu_vector[i].first, frame_time_wheel::kBitSeedFlag) >=
+                                    bgz_lock::kStillWheelMax,
+                                seed_bias_z_);
             feedInitDiag(imu_vector[i].first, imu_vector[i].second.first, imu_vector[i].second.second);
         }
         prevTime = curTime;
@@ -586,6 +600,14 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
         }
         prevTime_wheel = curTime_w;
     }
+
+    // [SW1-2155 고칠 방법 3] z 앵커 계승 깃발(비트 8) — 직전 처리 프레임 ~ 이 프레임(바퀴 시각) 사이 병진을 묻는다.
+    //   옛 깃발은 바퀴가 '도착'할 때 세우고 래치 때 지워서, 밀린 채 처리하면 [직전 래치 프레임, 그 래치 처리 순간]
+    //   사이 병진이 이미 지워져 다음 정지에서 옛 앵커를 잘못 계승했다(재생 STILL-DRIFT 재부팅 18건 중 13건).
+    //   프레임마다 이어 물어 앵커가 버퍼 보관(90 s)보다 오래 묵어도 된다. 못 찾으면(kMiss) '움직였음' — 잘못
+    //   계승하면 실제 이동을 되돌리지만(0.8~0.9 m + 재부팅), 잘못 신규로 잡으면 그새 흐름(mm~cm)이 들 뿐이다.
+    if (WHEEL_FRAME_TIME & frame_time_wheel::kBitZAnchor)
+        updateZAnchorFrameWheel(rclcpp::Time(header.stamp).seconds() + td - td_wheel);
 
     // [SW1-1938] 프레임별 휠 pose(받은 최신값) — 다리 병진을 원점 프레임에서 끊기 위해. 키는 IMU 시계
     //   프레임 시각(헤더 + td)으로 원점 시각과 같다.
@@ -1738,14 +1760,14 @@ void Estimator::gaugeSlideGuard()
                     const double ll = latest_leg_l_.load(), lr = latest_leg_r_.load();
                     const double yaw_now = Utility::R2ypr(Rs[frame_count]).x();
                     const bool base_inherit =
-                        anchor_history_valid_ && !z_anchor_wheel_moved_.load() &&
+                        anchor_history_valid_ && !zAnchorWheelMoved() &&
                         latest_leg_valid_.load() &&
                         std::fabs(ll - z_anchor_leg_l_) < kLegMatchRad &&
                         std::fabs(lr - z_anchor_leg_r_) < kLegMatchRad;
                     const bool xy_inherit =
                         base_inherit && std::fabs(anchor_net_yaw_rad_) < kNetYawMaxRad;
                     // 진단 캡처 — 아래 갱신·플래그 리셋 '전' 판정 시점 값(계승 미발동 수사)
-                    const int    diag_wheel_mv = z_anchor_wheel_moved_.load() ? 1 : 0;
+                    const int    diag_wheel_mv = zAnchorWheelMoved() ? 1 : 0;
                     const double diag_dl   = std::fabs(ll - z_anchor_leg_l_);
                     const double diag_dr   = std::fabs(lr - z_anchor_leg_r_);
                     const double diag_dyaw = std::fabs(
@@ -1780,6 +1802,7 @@ void Estimator::gaugeSlideGuard()
                     anchor_latch_t_       = stamp_now;  // [reboot-pose-seed] Q4 자격 판정용
                     anchor_history_valid_ = true;
                     z_anchor_wheel_moved_.store(false);
+                    z_anchor_wheel_moved_ft_ = false;  // [SW1-2155 고칠 방법 3] 두 깃발 모두 이 래치부터 다시
                     anchor_net_yaw_rad_   = 0.0;  // 물리 순회전 적분 재시작(계승 판정 기준점)
                     // 진단: 신규 판정 시 어느 조건이 깨졌는지(판정 '시점' 캡처값)
                     RCLCPP_INFO(rclcpp::get_logger("vins_gauge_guard"),
@@ -1918,11 +1941,46 @@ void Estimator::gaugeSlideGuard()
         //   주행 중 '일시정지'가 섞여 v14에서 3/3 오탐(t=117s, 그 20초간 로봇은 2.77m 주행).
         //   [발동] 새 실패 판정을 만들지 않고 기존 에스컬레이션을 세운다 — 저쪽은 "절제로
         //   못 끊는 오염", 이쪽은 "클램프로 못 끊는 오염"이라 결말(조기 재초기화)이 같다.
-        if (USE_STILL_DRIFT_GUARD && !guard_escalation_fire_)
+        // [SW1-2155 고칠 방법 3] 비트 1 이면 '지금(도착한)' 바퀴 대신 이 프레임 시각의 바퀴 자세로 지속 정지를
+        //   판정한다 — 밀린 채 '직진 뒤 멈춤' 프레임을 처리하면 프레임은 주행인데 지금 바퀴는 서 있어 거짓 경보가
+        //   났다(11-30 #2, 재생 38.76 s 5건). 프레임 시각 바퀴를 못 찾으면 이 프레임은 판정을 쉰다(거짓 경보를
+        //   늘리지 않는다). 옛 길(비트 0)은 읽는 자리·식을 그대로 둔다.
+        const bool             ft_still = (WHEEL_FRAME_TIME & frame_time_wheel::kBitStillAlarm) != 0;
+        frame_time_wheel::Pose ft_pose;
+        double                 ft_lag  = 0.0;
+        bool                   ft_skip = false;
+        if (USE_STILL_DRIFT_GUARD && !guard_escalation_fire_ && ft_still)
         {
+            const double t_fw = stamp_now + td - td_wheel;
+            if (frame_wheel_.poseAt(t_fw, &ft_pose) == frame_time_wheel::Query::kMiss)
+                ft_skip = true;
+            else
+                ft_lag = frame_wheel_.lastT() - t_fw;
+        }
+        if (USE_STILL_DRIFT_GUARD && !guard_escalation_fire_ && ft_skip)
+        {
+            // 쉼 — 이력에 넣지 않고 경보도 없다. 건너뛴 solve 는 연속을 0 으로(nextConsec 규칙).
+            //   [STILL-DRIFT] 태그는 발동 줄에만 둔다(분석 스크립트가 그 태그 든 줄을 발동으로 센다).
+            still_drift_consec_ = 0;
+            ++ft_still_skip_cnt_;
+            // 분당 한 번 — 센서 시각 기준(재생 배속과 무관). 절댓값이라 시계가 뒤로 가도 경고가 숨지 않는다.
+            if (std::fabs(stamp_now - ft_still_skip_warn_t_) >= 60.0)
+            {
+                ft_still_skip_warn_t_ = stamp_now;
+                RCLCPP_WARN(rclcpp::get_logger("vins_gauge_guard"),
+                            "[WHEEL-FT] 정지 경보 쉼 — 프레임 시각 바퀴 없음 (누적 %ld)", ft_still_skip_cnt_);
+            }
+        }
+        else if (USE_STILL_DRIFT_GUARD && !guard_escalation_fire_)
+        {
+            const auto wheel_x = [&]() { return ft_still ? ft_pose.x : latest_wheel_x_.load(); };
+            const auto wheel_y = [&]() { return ft_still ? ft_pose.y : latest_wheel_y_.load(); };
+            const auto wheel_yaw_deg = [&]() {
+                return ft_still ? ft_pose.yaw * 180.0 / M_PI : latest_wheel_yaw_.load() * 180.0 / M_PI;
+            };
             still_drift_hist_.emplace_back(stamp_now, Ps[frame_count],
-                                   Vector2d(latest_wheel_x_.load(), latest_wheel_y_.load()),
-                                   latest_wheel_yaw_.load() * 180.0 / M_PI);
+                                   Vector2d(wheel_x(), wheel_y()),
+                                   wheel_yaw_deg());
             // 지속 정지 판정에 필요한 만큼만 보관. 1.5는 **문턱이 아니라 버퍼 여유**다 —
             //   1보다 크기만 하면 거동이 같아서 yaml 키로 뺄 이유가 없다(튜닝 축 아님).
             constexpr double kHistKeepFactor = 1.5;
@@ -1935,6 +1993,7 @@ void Estimator::gaugeSlideGuard()
             const Vector3d *p_win = nullptr;   // 창(WIN) 시작 pose
             double t_win = -1.0;               // 그 pose의 시각 = 오염 시작 후보
             bool sustained = false;
+            double ft_win_mm = 0.0, ft_win_deg = 0.0;  // 지속 정지 판정 창의 바퀴 변위·회전(비트 1 로그용)
             for (auto it = still_drift_hist_.rbegin(); it != still_drift_hist_.rend(); ++it)
             {
                 const double age = stamp_now - std::get<0>(*it);
@@ -1951,16 +2010,21 @@ void Estimator::gaugeSlideGuard()
                     //   회전 30/105.6 = 0.284rad = 16.3°에서 그냥 넘는다.
                     //   실기 실증(dv1_r1): 회전 전환 구간에서 5회 과발동, 그때 다리 yaw가
                     //   ±45~90°였다. 휠 yaw도 함께 게이트해야 한다(휠 w는 외부 관측).
-                    const double dyaw = std::fabs(yaw_slide_guard::wrappedDeltaDeg(
-                        latest_wheel_yaw_.load() * 180.0 / M_PI, std::get<3>(*it)));
+                    //   [SW1-2155] 비트 1 은 unwrap 값의 차 — ±π 를 넘는 회전도 그대로 센다.
+                    const double dyaw =
+                        ft_still ? std::fabs(wheel_yaw_deg() - std::get<3>(*it))
+                                 : std::fabs(yaw_slide_guard::wrappedDeltaDeg(
+                                       latest_wheel_yaw_.load() * 180.0 / M_PI, std::get<3>(*it)));
                     //   ≤0 이면 yaw 검사 안 함(A/B 대조군). 이 저장소 관행과 동일 —
                     //   still_cum_z_max_m(0=끔)·still_cum_yaw_max_deg(<=0 비활성).
                     //   ⚠️`dyaw < 0`으로 두면 항상 거짓이 되어 가드 '전체'가 죽으니 분기 필수.
                     const bool yaw_ok =
                         (STILL_CHECK_YAW_TOL_DEG <= 0.0) || (dyaw < STILL_CHECK_YAW_TOL_DEG);
-                    sustained = (Vector2d(latest_wheel_x_.load(), latest_wheel_y_.load()) -
-                                 std::get<2>(*it)).norm() < STILL_CHECK_XY_TOL &&
+                    const double wheel_disp = (Vector2d(wheel_x(), wheel_y()) - std::get<2>(*it)).norm();
+                    sustained = wheel_disp < STILL_CHECK_XY_TOL &&
                                 yaw_ok;
+                    ft_win_mm  = wheel_disp * 1000.0;
+                    ft_win_deg = dyaw;
                     break;
                 }
             }
@@ -1977,6 +2041,12 @@ void Estimator::gaugeSlideGuard()
             //   ⚠️그 밖의 판정식(끝점·문턱)은 손대지 않는다 — v16 폭주 검출 근거를 보존한다.
             //   변위(div)는 건너뛸 때도 계산해 로그에 남긴다 — "건너뛰지 않았으면 셌을 solve" 를
             //   [STILL-DRIFT-SKIP-OVER](스로틀 없음)로 구분해야 수정의 인과를 재생 로그로 확인할 수 있다.
+            // 비트 1 이면 [STILL-DRIFT]·[STILL-DRIFT-SKIP-OVER] 줄 끝에 프레임 시각 바퀴 창·밀림을 덧붙인다
+            //   (줄 앞쪽은 그대로 — 기존 분석 정규식이 맞게). 옛 길은 빈 꼬리라 글자가 같다.
+            char ft_tail[96] = "";
+            if (ft_still)
+                std::snprintf(ft_tail, sizeof(ft_tail), " 프레임바퀴창=%.1fmm/%.1f° 밀림=%.2fs", ft_win_mm,
+                              ft_win_deg, ft_lag);
             const bool have_win = sustained && (p_win != nullptr);
             const double div    = have_win ? (Ps[frame_count] - *p_win).head<2>().norm() : 0.0;
             const bool   over   = have_win && div > STILL_DRIFT_MAX;
@@ -2008,11 +2078,11 @@ void Estimator::gaugeSlideGuard()
                     RCLCPP_INFO(rclcpp::get_logger("vins_gauge_guard"),
                                 "[STILL-DRIFT-SKIP-OVER] t=%.3f 사유=%s 변위 %.3fm(상한 %.3f) 창 %.2fs "
                                 "자이로 노름 평균 %.3f/원시 %.3f 블록최대 %.3f rad/s(상한 %.3f, 표본 %zu·%.2fs) "
-                                "다리게이트=%d 연속(리셋 전)=%d",
+                                "다리게이트=%d 연속(리셋 전)=%d%s",
                                 stamp_now, still_drift_guard::skipReasonName(why), div, STILL_DRIFT_MAX,
                                 win_len, gw.meanNorm(), gw.meanRaw(), gw.maxBlockNorm(),
                                 STILL_DRIFT_GYRO_BUSY, gw.n, gw.covered_sec, leg_gated ? 1 : 0,
-                                still_drift_consec_);
+                                still_drift_consec_, ft_tail);
                 }
                 else if (body_moving)
                 {
@@ -2048,9 +2118,9 @@ void Estimator::gaugeSlideGuard()
                 RCLCPP_WARN(rclcpp::get_logger("vins_gauge_guard"),
                             "[STILL-DRIFT] t=%.3f 정지 확정인데 VINS가 %.3fs 창에서 %.3fm "
                             "이동(연속 %d회, 상한 %.3fm) — 클램프로 못 끊는 폭주 → "
-                            "조기 재초기화 요청",
+                            "조기 재초기화 요청%s",
                             stamp_now, STILL_DRIFT_WINDOW_SEC, div, still_drift_consec_,
-                            STILL_DRIFT_MAX);
+                            STILL_DRIFT_MAX, ft_tail);
             }
         }
 
@@ -2611,12 +2681,55 @@ void Estimator::logFirstPoseDiag(
                 init_motion_diag::firstPoseLine(init_diag_session_, t, st).c_str());
 }
 
+double Estimator::wheelSpeedAt(double t_imu, int bit)
+{
+    if (!(WHEEL_FRAME_TIME & bit))
+        return last_wheel_speed_.load();
+    double v = 0.0;
+    if (frame_wheel_.speedAt(t_imu - td_wheel, &v) != frame_time_wheel::Query::kMiss)
+        return v;
+    // 못 찾으면(기동·시계 역행·틈 직후) '지금' 값으로 물러선다 — 게이트·잠금이 영원히 기다리지 않게.
+    //   이 수는 IMU 표본 수가 아니라 물러선 '질의' 수다 — 표본 하나에 켜진 비트에 따라 최대 5번 묻는다
+    //   (비트 2: 게이트·Bg_z·[INIT-DIAG], 비트 4: 시드 누적기 둘).
+    ++ft_speed_miss_cnt_;
+    if (std::fabs(t_imu - ft_speed_miss_warn_t_) >= 60.0)  // 분당 한 번 — 센서 시각 기준, 시계 역행에도 숨지 않게
+    {
+        ft_speed_miss_warn_t_ = t_imu;
+        RCLCPP_WARN(rclcpp::get_logger("vins_wheel_ft"), "[WHEEL-FT] IMU 시각 바퀴 없음 — 지금 값 씀 (누적 %ld)",
+                    ft_speed_miss_cnt_);
+    }
+    return last_wheel_speed_.load();
+}
+
+void Estimator::updateZAnchorFrameWheel(double cur_fw)
+{
+    // 직전 처리 프레임이 없으면(clearState 뒤 첫 프레임) 구간 없이 기준만 세운다 — 이때는 앵커 이력이 없어
+    //   계승이 원래 불가능하다.
+    if (ft_prev_frame_wheel_t_ >= 0.0 && frame_wheel_.everPushed())
+    {
+        double     lin_max = 0.0;
+        const auto r       = frame_wheel_.maxLinIn(ft_prev_frame_wheel_t_, cur_fw, &lin_max);
+        if (r == frame_time_wheel::Query::kMiss || lin_max > frame_time_wheel::kLinMovedMps)
+            z_anchor_wheel_moved_ft_ = true;
+    }
+    ft_prev_frame_wheel_t_ = cur_fw;
+}
+
+bool Estimator::zAnchorWheelMoved() const
+{
+    // 바퀴를 한 번도 받지 못한 설정(use_wheel 0 등)은 옛 깃발을 따른다
+    if ((WHEEL_FRAME_TIME & frame_time_wheel::kBitZAnchor) && frame_wheel_.everPushed())
+        return z_anchor_wheel_moved_ft_;
+    return z_anchor_wheel_moved_.load();
+}
+
 void Estimator::feedInitDiag(double t, const Eigen::Vector3d &acc, const Eigen::Vector3d &gyr)
 {
     // init 전(INITIAL)에만 모은다 — 평소 주행 중 비용은 이 분기 하나
     if (solver_flag != INITIAL)
         return;
-    init_motion_diag_.add(t, acc, gyr, last_wheel_speed_.load() >= bgz_lock::kStillWheelMax);
+    init_motion_diag_.add(t, acc, gyr,
+                          wheelSpeedAt(t, frame_time_wheel::kBitGate) >= bgz_lock::kStillWheelMax);
 }
 
 void Estimator::logInitEndDiag(const char *path)
@@ -4127,7 +4240,8 @@ void Estimator::inputWheel(double t, const Vector3d &linearVelocity,
     // [SW1-1866 07-31] z 앵커 계승 판정 입력 — 휠 '병진'이 있었으면 바닥 기준 이동
     //   가능성 → 계승 차단. 제자리 회전은 z 불변이라 병진만 본다. 임계 0.05 = 저속
     //   데드밴드 실측 상한(그 이하는 엔코더가 물리적으로 정지와 구분 못 함).
-    if (linearVelocity.norm() > 0.05)
+    //   [SW1-2155] 값은 프레임 시각 깃발(비트 8)과 한 곳에서 정한다 — frame_time_wheel::kLinMovedMps(0.05).
+    if (linearVelocity.norm() > frame_time_wheel::kLinMovedMps)
         z_anchor_wheel_moved_.store(true);
     // Step1: fast-predict/퍼블리시 생략 (VINS 출력은 vision+IMU 기반 그대로 유지)
 }

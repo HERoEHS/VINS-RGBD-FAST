@@ -263,7 +263,8 @@ private:
         if (rebased)
             RCLCPP_WARN(get_logger(), "[WHEEL-REBASE] 시계 역행 뒤 첫 휠 표본 — 기준 %.3f → %.3f 로 다시 잡음",
                         prev_t, t);
-        if (imu_gap::needsRestart(v))
+        const bool gap_restart = imu_gap::needsRestart(v);
+        if (gap_restart)
             restartEstimatorOnGap("WHEEL", prev_t, t, WHEEL_GAP_MAX_S);
         else if (v == imu_gap::Verdict::kDisorder)
         {
@@ -278,16 +279,20 @@ private:
         Eigen::Vector3d gyr(wheel_msg->twist.twist.angular.x,
                             wheel_msg->twist.twist.angular.y,
                             wheel_msg->twist.twist.angular.z);
+        const auto  &p   = wheel_msg->pose.pose.position;
+        const auto  &q   = wheel_msg->pose.pose.orientation;
+        const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+        // [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 버퍼 — inputWheel 보다 먼저 넣는다. 그러면 추정기가 이 표본을
+        //   기다려 받았을 때 버퍼에도 있어 가드 길의 kHold 가 거의 안 생긴다. 비트 0 에서도 넣는다(판정·로그 무변경).
+        //   기준 다시 잡기·WHEEL 틈 재시작이면 옛 시간축 이력을 지운 뒤 넣는다.
+        frame_time_wheel::pushAfterGate(estimator.frame_wheel_, rebased, gap_restart, t, p.x, p.y, yaw,
+                                        std::max(vel.norm(), gyr.norm()), vel.norm());
         estimator.inputWheel(t, vel, gyr);
         // [reboot-pose-seed] 휠 odom pose 최신값 — 재초기화 다리(bridge) 병진 소스.
         //   휠 odom은 VINS reboot와 무관한 외부 적분이라 캡처~재init 사이 연속.
-        const auto &p = wheel_msg->pose.pose.position;
-        const auto &q = wheel_msg->pose.pose.orientation;
         estimator.latest_wheel_x_.store(p.x);
         estimator.latest_wheel_y_.store(p.y);
-        estimator.latest_wheel_yaw_.store(
-            std::atan2(2.0 * (q.w * q.z + q.x * q.y),
-                       1.0 - 2.0 * (q.y * q.y + q.z * q.z)));
+        estimator.latest_wheel_yaw_.store(yaw);
     }
 
     // [SW1-1837] 다리 실측 각도 콜백 — 관절명으로 다리 두 개만 추출해 이벤트 detector에 전달.
