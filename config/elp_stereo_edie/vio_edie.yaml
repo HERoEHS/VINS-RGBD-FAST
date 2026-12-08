@@ -114,7 +114,10 @@ max_cnt: 150     # 게이트② 관점에선 max_cnt↑ = CPU↑ → 오히려 �
 min_dist: 25
 freq: 10
 F_threshold: 1.0
-show_track: 1
+# show_track: 1 = 추적 그림(feature_img)·점구름·키포즈·카메라 자세 표시 발행. 12-09 기본 끔(0) — 이 발행이 계산과 같은
+#   뒷단 줄에서 프레임마다 돌아 밀림을 키움(PC 재생 v16 4.5배: 밀림 중앙 −63 %·CPU −9.5~−15 %, 위치 계산은 그대로).
+#   1 이면 온라인 외부값 파일(extrinsic_parameter.txt) 쓰기도 함께 켜짐. rviz 로 볼 때만 1 (doc/HF_LAG_GATE.md §7).
+show_track: 0
 equalize: 1 #0
 fisheye: 0
 

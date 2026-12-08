@@ -23,7 +23,7 @@
   IMU 스레드가 NaN 을 보면 스스로 처음으로 돌리고, 열려 있던 닫힘은 `끝=재시작` 줄로 남긴다.
   잠금 순서: `updateLatestStates` 는 m_propagate → m_imu, `clearState` 는 m_imu 를 놓은 뒤 m_propagate.
 
-### 2-2. 진짜 문 (스위치 `hf_lag_max_s`, 기본 0 = 끔)
+### 2-2. 진짜 문 (스위치 `hf_lag_max_s`, 저장소 기본 5.0 — 12-08 켬, 0 = 끔)
 - `L > 문턱` 이면 닫고(imu_propagate·HF TF 발행만 멈춤, predict 는 계속), `L ≤ 문턱 − 0.5 s` 면 연다(되튐 — 해가 나올 때마다
   L 이 톱니처럼 오르내려 문턱 근처에서 깜빡이지 않게).
 - 발행 = **영상 신선(hf_image_timeout_s 문) AND 밀림 문 열림**. 판정은 IMU 표본이 들어올 때만, 센서 시각으로.
@@ -77,7 +77,7 @@
 
 ## 4. 스위치
 
-- `config/elp_stereo_edie/vio_edie.yaml` 의 `hf_lag_max_s`. 0 = 끔(키가 없으면 0), 1.0 미만 = 끔(WARN). 저장소 값 0.
+- `config/elp_stereo_edie/vio_edie.yaml` 의 `hf_lag_max_s`. 0 = 끔(키가 없으면 0), 1.0 미만 = 끔(WARN). 저장소 값 5.0(12-08 4호기 자동 모드 1분 기록을 보고 켬, 처음 넣을 때는 0).
 - 후보(녹화 5개 흉내, DESIGN §2-3·§5): **5.0** — 도킹 되풀이·앉기 0번, 따라가기 13분에 1번 5.3 s /
   **4.0** — 도킹 0번, 따라가기 4번(최장 10.7 s). 2·3 s 는 도킹 도중 닫힘이 나와 후보에서 뺐다.
 - 시작 줄: `HF_LAG_MAX_S: <값> (0 = 끔 — …)`. 빌드 없이 바꾸고 다음 VINS 시작부터 적용.
@@ -105,7 +105,20 @@
 - `test_hf_lag_gate`(순수): 0·1.0 미만 = 끔, 문턱 넘김(엄격 >), 되튐(−0.5 s), NaN, 톱니(0.2 s)에도 닫힘 1번, 끄면 열림,
   진짜 문 경고 시점·건너뛴 수·재시작 끝, 그림자 셈 = 순수 Gate(횟수·시간), 영상 겹침 img 따로, 되감기 새 창, INITIAL 초,
   간격 막기, NaN 재시작 끝(4·5 만), 줄 글자 고정(60 s·'-'·닫힘·끊김·복귀·영상 복귀 옛 글자).
-- `test_hf_lag_gate_wiring`(실물 Estimator, ros 격리): 키 없음 = 0·저장소 = 0·1.0 미만 WARN·값 유지, 문 켬 → 밀린 동안 수신 0·
+- `test_hf_lag_gate_wiring`(실물 Estimator, ros 격리): 키 없음 = 0·저장소 = 5.0(`DeployedYamlIsFive`)·1.0 미만 WARN·값 유지, 문 켬 → 밀린 동안 수신 0·
   predict 계속·L ≤ 문턱 − 0.5 에서 재개, 문 끔 → 밀림 100 s 여도 수신 수·값이 해 시각 NaN 길과 같음, clearState 가 IMU 스레드
   상태를 안 건드림·첫 해 전 닫힘 없음·'끝=재시작' 줄, 영상 문과 겹침(두 순서), 영상 문 줄 옛 글자, 60 s 줄·그림자 닫힘 줄이
   같은 입력의 순수 Monitor 와 글자까지 같음(INITIAL·영상 끊김·재시작 요청 구간 포함).
+
+## 7. 관련 — show_track 기본 끔 (2026-12-09, 밀림 줄이기)
+
+- `vio_edie.yaml` 의 `show_track`(추적 그림·점구름·키포즈·카메라 자세 표시 발행)을 1 → 0 으로 바꿨다. 위치 계산은 그대로다 —
+  `SHOW_TRACK` 을 읽는 6곳은 모두 그림·발행·파일 쓰기뿐이고, `estimator.cpp:799` 는 이미 다 쓴 그 프레임 `image` 표에서 움직이는 점만 지운다(그림 함수로만 감).
+- 까닭: 그 발행이 계산과 같은 뒷단 스레드에서 프레임마다 돌아(`estimator_nodelet.cpp:708-714`) 뒤 프레임이 줄을 선다.
+  계산원이 손님마다 영수증 그림을 그리면 그 몇 ms 가 뒤에 선 손님 모두에게 쌓이는 것과 같다.
+- PC 재생(v16 4.5배, 같은 바이너리, 켬·끔·끔·켬 4판): 밀림 중앙 1.56·1.96 → 0.57·0.71 s(약 −63 %), 최대 13.8·11.1 → 7.0·7.7 s,
+  추정기 CPU −9.5 %·−15.1 %, 궤적 끝은 켠 판 띠 안. 미리 정한 규칙(두 짝 모두 CPU −10 % 넘게)으로는 '권고 없음'이었고,
+  사용자 결정으로 껐다. 4호기에서 같은 비율일지는 60 s 줄(§3-1)로 본다. 정본: `bag/analysis/vins_reinit_20261130/fix_show_track/replay/RESULT.md`.
+- 꺼서 함께 멈추는 것: `/vins_estimator/key_poses`·`camera_pose`·`camera_pose_visual`·`point_cloud`·`history_cloud`·`feature_img`,
+  온라인 외부값 파일 `extrinsic_parameter.txt` 쓰기(`visualization.cpp:232`, estimate_extrinsic 1 이어도). edie9 안에서 이 토픽·파일을 코드로 받는 곳은 없다.
+- rviz 로 추적을 볼 때만 로봇 yaml 에서 1 로 바꾸고 VINS 를 다시 켠다(빌드 불필요).
