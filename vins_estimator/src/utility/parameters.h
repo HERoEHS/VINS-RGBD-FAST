@@ -257,6 +257,9 @@ extern double IMU_GAP_MAX_S;
 extern double WHEEL_GAP_MAX_S;
 // [SW1-1959 도킹 위치 나이] 영상 수신 공백이 이 값[s]을 넘으면 HF 위치(imu_propagate·HF TF) 발행 중단. 0=끔.
 extern double HF_IMAGE_TIMEOUT_S;
+// [SW1-2155 E-2] 밀림 문 [s] — VINS 밀림 L(IMU 시각 − 마지막 해의 프레임 시각)이 이 값을 넘는 동안 HF 위치 발행 중단,
+//   L ≤ 값 − 0.5 s 면 재개. 0 = 끔(키가 없으면 0), 1.0 미만은 끔으로 고침. 그림자 문·[HF-LAG] 60 s 줄은 이 값과 무관하게 늘 남는다.
+extern double HF_LAG_MAX_S;
 
 // ===== failureDetection 문턱 (SW1-1866 08-10, R1) =====
 //   원래 estimator.cpp::failureDetection()에 매직넘버로 박혀 있던 값들(Day-1 규칙 6 위반).

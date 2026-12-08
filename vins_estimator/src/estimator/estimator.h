@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -31,6 +32,7 @@
 #include "../utility/depth_adopt_probe.h"
 #include "../utility/reboot_seed.h"   // [SW1-1936] BridgeSnap·MotionGatedYaw 멤버
 #include "../utility/hf_image_gate.h"
+#include "../utility/hf_lag_gate.h"  // [SW1-2155 E-2] 밀림 문·[HF-LAG] 기록
 #include "../utility/fail_cause.h"
 #include "stale_frame_gate.h"
 #include <cstdlib>
@@ -83,6 +85,14 @@ public:
     //   clearState 에서 지우지 않는다: 재시작 직후 "아직 못 받음"으로 돌아가면 차단이 풀려 버린다.
     std::atomic<hf_image_gate::TimePoint> last_image_arrival_{hf_image_gate::kNoImageYet};
     hf_image_gate::CutTracker             hf_cut_;  // 콜백 스레드 전용(rclcpp::spin 단일 스레드)
+    // [SW1-2155 E-2] 마지막 해의 프레임 시각(Headers[frame_count] + td) — 밀림 L = IMU 시각 − 이 값. 처음·clearState 뒤 NaN(해 없음).
+    //   m_propagate 로 지킨다: updateLatestStates(백엔드)가 쓰고, clearState(백엔드·트래커)가 NaN 을 넣고, inputIMU 가 읽는다.
+    //   latest_time 은 predict 가 IMU 마다 앞당기므로 따로 둔다.
+    double latest_solve_time_{std::numeric_limits<double>::quiet_NaN()};
+    // 밀림 문·그림자 문·60 s 창 — IMU 콜백 스레드 전용. clearState 가 직접 지우지 않는다(다른 스레드라 경합) —
+    //   IMU 스레드가 latest_solve_time_ 의 NaN 을 보고 스스로 처음으로 돌린다.
+    hf_lag_gate::PublishGate hf_lag_;
+    hf_lag_gate::Monitor     hf_lag_mon_;
     // [SW1-1883] 창 분단 판정(진단) — 슬롯 1..frame_count 중 IMU 사전적분 sum_dt가 max_dt_s를 넘는 첫 슬롯(없으면 -1).
     //   양수면 최적화·marg가 그 구간 factor를 빼서 창이 끊긴 상태. MARG-GUARD 로그 정보용.
     int  preintGapSlot(double max_dt_s) const;
@@ -144,6 +154,8 @@ public:
     Matrix3d predictMotion(double t0, double t1);
 
     void inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity);
+    // [SW1-2155 E-2] 밀림 문 한 걸음 — inputIMU 안에서만 부른다(IMU 콜백 스레드). image_cut = 지금 영상 문이 닫힘.
+    void stepHfLagGate(double t, double lag, bool image_cut);
 
     void predict(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity);
 

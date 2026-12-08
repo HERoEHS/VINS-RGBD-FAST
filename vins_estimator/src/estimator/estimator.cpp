@@ -292,6 +292,14 @@ void Estimator::clearState()
     prevTime = -1;
 
     initFirstPoseFlag = false;
+
+    // [SW1-2155 E-2] 해 없음 표시만 넣는다. 밀림 문·그림자 상태는 IMU 스레드 전용이라 여기서 지우지 않는다(이 함수는
+    //   백엔드·트래커 스레드가 부른다) — IMU 스레드가 NaN 을 보고 스스로 처음으로 돌리고 '끝=재시작' 줄을 남긴다.
+    //   m_imu 를 놓은 뒤에 잡는다(잠금 순서 m_propagate → m_imu 인 updateLatestStates 와 엇갈리지 않게).
+    {
+        std::lock_guard<std::mutex> lk(m_propagate);
+        latest_solve_time_ = std::numeric_limits<double>::quiet_NaN();
+    }
 }
 
 void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
@@ -4178,8 +4186,55 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration,
     //     make_pair(t, make_pair(linearAcceleration, angularVelocity)));
     m_imu.unlock();
 
+    // [SW1-2155 E-2] 감시(60 s 창·밀림 문) 입력용 상태 — 예측 블록 조건은 아래에서 블록 바로 앞에 다시 읽는다.
+    const bool non_linear = solver_flag == Estimator::SolverFlag::NON_LINEAR;
+    const bool resetting  = reset_request_.load();
+    const bool running    = non_linear && !resetting;
+
+    // [SW1-1959 도킹 위치 나이] 영상 신선 판정 — 값·로그는 예전 그대로이고, 밀림 문 복귀 줄과 60 s 창의 img 칸이
+    //   같은 판정을 쓰도록 계산만 위로 올렸다(hf_cut_ 갱신·경고는 아래 예측 블록 안 그대로).
+    const hf_image_gate::TimePoint now          = hf_image_gate::Clock::now();
+    const hf_image_gate::TimePoint last_arrival = last_image_arrival_.load();
+    const bool fresh = hf_image_gate::hfImageFresh(now, last_arrival, HF_IMAGE_TIMEOUT_S);
+    const double gap_s = std::chrono::duration<double>(now - last_arrival).count();
+
+    // [SW1-2155 E-2] 밀림 L = 지금 IMU 시각 − 마지막 해의 프레임 시각(해가 없으면 NaN = L 없음).
+    //   예측 블록(NON_LINEAR 게이트) 앞에서 판정한다 — INITIAL·재시작 요청 중인 시간도 60 s 창에 세고, 진짜 문과
+    //   그림자 문이 같은 자리·같은 L 로 갱신돼야 '그림자 5.0' 이 '문을 5.0 으로 켰다면' 과 1:1 로 맞는다.
+    double solve_t;
+    {
+        std::lock_guard<std::mutex> lk(m_propagate);
+        solve_t = latest_solve_time_;
+    }
+    // 재시작 요청 중 = 세션 끝으로 보고 L 없음. IMU 시각이 1 s 넘게 뛴 표본은 재시작 요청을 세운 뒤에도 여기 들어오므로
+    //   (estimator_nodelet.cpp imu_callback) 그 표본의 L 은 엉터리다 — 그림자 닫힘·음수 길이·거짓 복귀를 막는다.
+    const double lag       = resetting ? std::numeric_limits<double>::quiet_NaN() : t - solve_t;
+    const bool   image_cut = running && !fresh;
+    stepHfLagGate(t, lag, image_cut);
+    {
+        hf_lag_gate::Monitor::Input in;
+        in.t            = t;
+        in.lag          = lag;
+        in.img_cut      = image_cut;
+        in.initializing = !non_linear;
+        in.resetting    = resetting;
+        const hf_lag_gate::Monitor::Output mon = hf_lag_mon_.onSample(in);
+        for (int i = 0; i < mon.n_ends; ++i)
+        {
+            const hf_lag_gate::ClosureEnd &e = mon.ends[i];
+            RCLCPP_INFO(rclcpp::get_logger("vins_hf_lag"), "%s",
+                        hf_lag_gate::closureLine(hf_lag_gate::kShadowName[e.shadow], e.start_t, e.len_s,
+                                                 e.max_lag, e.restart)
+                            .c_str());
+        }
+        if (mon.window_done)
+            RCLCPP_INFO(rclcpp::get_logger("vins_hf_lag"), "%s",
+                        hf_lag_gate::windowLine(mon.window).c_str());
+    }
+
     // [SW1-1883 후속] 스탬프 간극 재시작 요청 중엔 HF 예측·발행 차단 — 점프 샘플로 predict하면 dt=점프폭(5~37 s)의
     //   전파 pose가 imu_propagate/HF TF로 그대로 나가 도킹 컨트롤러에 닿는다(critic B-3). clearState 뒤엔 INITIAL이라 자동 차단.
+    //   위의 non_linear·resetting 을 쓰지 않고 여기서 다시 읽는다 — 확인과 예측 사이가 벌어지면 clearState 와 엇갈릴 틈이 넓어진다.
     if (solver_flag == Estimator::SolverFlag::NON_LINEAR && !reset_request_.load())
     {
         // predict imu (no residual error)
@@ -4196,10 +4251,6 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration,
         // [SW1-1959 도킹 위치 나이] 영상이 끊기면 발행만 멈춘다 — 표류 위치에 새 시각을 찍어 내보내면 도킹의
         //   나이 검사를 통과해 버린다. predict 는 계속 돌려 복귀(재시작 없는 경우) 때 값이 이어지게 한다.
         //   NON_LINEAR 안에서만 판정하므로 "복귀" 경고는 재초기화가 끝나 발행이 실제로 재개될 때 찍힌다.
-        const hf_image_gate::TimePoint now          = hf_image_gate::Clock::now();
-        const hf_image_gate::TimePoint last_arrival = last_image_arrival_.load();
-        const bool fresh = hf_image_gate::hfImageFresh(now, last_arrival, HF_IMAGE_TIMEOUT_S);
-        const double gap_s = std::chrono::duration<double>(now - last_arrival).count();
         switch (hf_cut_.update(fresh, now))
         {
         case hf_image_gate::CutEvent::kCut:
@@ -4213,15 +4264,54 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration,
                         hf_cut_.blockedSamples());
             break;
         case hf_image_gate::CutEvent::kRecovered:
-            RCLCPP_WARN(rclcpp::get_logger("vins_hf_gate"),
-                        "[HF-GATE] 영상 복귀: 발행 재개(%.1f s 동안 중단, 건너뛴 발행 누적 %ld개)",
-                        hf_cut_.cutDurationS(now), hf_cut_.blockedSamples());
+            // [SW1-2155 E-2] 밀림 문이 열려 있으면(끔 포함) 옛 글자 그대로 — 닫혀 있을 때만 "발행은 아직" 을 덧붙인다
+            RCLCPP_WARN(rclcpp::get_logger("vins_hf_gate"), "%s",
+                        hf_lag_gate::imageRecoveredLine(hf_cut_.cutDurationS(now), hf_cut_.blockedSamples(),
+                                                        hf_lag_.closed())
+                            .c_str());
             break;
         case hf_image_gate::CutEvent::kNone:
             break;
         }
-        if (fresh)
+        // [SW1-2155 E-2] 발행 = 영상 신선 AND 밀림 문 열림. 밀림 문은 발행만 막고 predict 는 계속 돈다.
+        if (hf_lag_.closed())
+            hf_lag_.noteBlocked();
+        if (fresh && !hf_lag_.closed())
             pubLatestOdometry(pub_P, Quaterniond(pub_R), Vector3d(net_R * latest_V), t);
+    }
+}
+
+// [SW1-2155 E-2] 진짜 밀림 문 — 판정과 [HF-LAG] 끊김·지속·복귀·닫힘 줄. 꺼져 있으면(hf_lag_max_s < 1.0) 해가 없을 때
+//   처음으로 돌리기만 하고 아무 줄도 남기지 않는다. 문턱은 매 표본 전역에서 다시 읽는다(시험이 바꿔 끼울 수 있게, 값 하나라 싸다).
+void Estimator::stepHfLagGate(double t, double lag, bool image_cut)
+{
+    hf_lag_.setMaxS(HF_LAG_MAX_S);
+    // 표본마다(초당 수백 번) 로거를 새로 만들지 않게 한 번만
+    static const rclcpp::Logger logger = rclcpp::get_logger("vins_hf_lag");
+    switch (hf_lag_.update(t, lag))
+    {
+    case hf_lag_gate::PublishGate::Event::kCut:
+        RCLCPP_WARN(logger, "%s", hf_lag_gate::lagCutLine(lag, hf_lag_.maxS(), hf_lag_.cutCount()).c_str());
+        break;
+    case hf_lag_gate::PublishGate::Event::kStillCut:
+        RCLCPP_WARN(logger, "%s", hf_lag_gate::lagStillLine(lag, hf_lag_.blockedTotal()).c_str());
+        break;
+    case hf_lag_gate::PublishGate::Event::kRecovered:
+        RCLCPP_WARN(logger, "%s",
+                    hf_lag_gate::lagRecoveredLine(lag, hf_lag_.lastLengthS(), hf_lag_.blockedThis(),
+                                                  hf_lag_.maxLag(), image_cut)
+                        .c_str());
+        RCLCPP_INFO(logger, "%s",
+                    hf_lag_gate::closureLine("문", hf_lag_.sinceT(), hf_lag_.lastLengthS(), hf_lag_.maxLag(), false)
+                        .c_str());
+        break;
+    case hf_lag_gate::PublishGate::Event::kRestartEnd:
+        RCLCPP_INFO(logger, "%s",
+                    hf_lag_gate::closureLine("문", hf_lag_.sinceT(), hf_lag_.lastLengthS(), hf_lag_.maxLag(), true)
+                        .c_str());
+        break;
+    case hf_lag_gate::PublishGate::Event::kNone:
+        break;
     }
 }
 
@@ -4288,6 +4378,8 @@ void Estimator::updateLatestStates()
     const double           diag_t_pre = latest_time;
 
     latest_time = Headers[frame_count] + td;
+    // [SW1-2155 E-2] 밀림 L 의 기준 — latest_time 은 아래 재적분·predict 가 IMU 시각으로 앞당기므로 따로 남긴다
+    latest_solve_time_ = latest_time;
     latest_P    = Ps[frame_count];
     latest_Q    = Rs[frame_count];
     latest_V    = Vs[frame_count];

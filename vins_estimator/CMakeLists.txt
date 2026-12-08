@@ -269,6 +269,9 @@ if(BUILD_TESTING)
   # [SW1-1959] 영상 끊김 시 HF 발행 중단 판정 — 헤더 단독 순수 함수 테스트
   ament_add_gtest(test_hf_image_gate test/test_hf_image_gate.cpp)
 
+  # [SW1-2155 E-2] 밀림 문 판정·그림자 문·60 s 창 셈·[HF-LAG] 줄 형식 — 헤더 단독 순수 함수 테스트
+  ament_add_gtest(test_hf_lag_gate test/test_hf_lag_gate.cpp)
+
   # [SW1-1964] 영상 속도 제한기 — 재시작 때 시간 기준·받은 사진 수 함께 리셋(재시작 뒤 영구 정지 재발 방지)
   ament_add_gtest(test_frontend_rate_limiter test/test_frontend_rate_limiter.cpp)
   target_compile_definitions(test_frontend_rate_limiter PRIVATE
@@ -316,6 +319,11 @@ if(BUILD_TESTING)
   target_compile_definitions(test_hf_image_gate_wiring PRIVATE
     VINS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
   target_link_libraries(test_hf_image_gate_wiring vins_lib)
+  # [SW1-2155 E-2] hf_lag_max_s 읽기 + inputIMU 밀림 문 배선(발행만 멈춤·끄면 옛 길·clearState·영상 문 겹침·60 s 줄)
+  ament_add_ros_isolated_gtest(test_hf_lag_gate_wiring test/test_hf_lag_gate_wiring.cpp)
+  target_compile_definitions(test_hf_lag_gate_wiring PRIVATE
+    VINS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+  target_link_libraries(test_hf_lag_gate_wiring vins_lib)
 
   # [SW1-1948] 설치본(share)에 config 가 실제로 들어가고 launch 기본값이 그 파일을 가리키는지 — colcon test 는 install 뒤라 share 를 직접 본다
   find_package(ament_cmake_pytest REQUIRED)
