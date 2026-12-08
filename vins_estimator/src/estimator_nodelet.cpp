@@ -1,6 +1,9 @@
 #include <atomic>
 #include "utility/imu_gap.h"
 #include "utility/frontend_rate_limiter.h"
+#include "utility/lag_cap.h"  // [SW1-2155 E-4] 밀림 상한
+#include <limits>
+#include <vector>
 #include <condition_variable>
 #include <cv_bridge/cv_bridge.h>
 #include <map>
@@ -164,6 +167,11 @@ private:
     int    pub_count        = 1;
 
     double last_imu_t   = 0;
+    // [SW1-2155 E-4] 밀림 상한 — 뒷단 스레드 전용(잠금 불필요). 마지막 처리 프레임 헤더(td 뺌, 처음 NaN)·60 s 기록·찍을 줄 모음.
+    double                                lag_cap_last_processed_t_{std::numeric_limits<double>::quiet_NaN()};
+    lag_cap::Monitor                      lag_cap_mon_;
+    std::vector<lag_cap::Monitor::Output> lag_cap_events_;
+    std::vector<lag_cap::FrameInfo>       lag_cap_decisions_;  // 판단 줄(DEBUG)로 찍을 판단 모음
     // [SW1-1883 후속] 스탬프 간극 재시작 — 콜백 스레드에서 추정기를 비우고, 트래커 스레드 소유 플래그는
     //   원자 요청으로 넘겨 그 스레드가 스스로 리셋한다(이미지 불연속 경로와 동일 결과, 데이터 경합 없음).
     std::atomic<bool> tracker_reset_request_{false};
@@ -624,6 +632,7 @@ private:
             while (feature_buf.empty())
                 con_estimator.wait(locker);
 
+            const long q_at_pop = static_cast<long>(feature_buf.size());  // [SW1-2155 E-4] 꺼낼 때 줄 길이(이 프레임 포함)
             auto feature_msg = std::move(feature_buf.front());
             feature_buf.pop();
             locker.unlock();
@@ -635,6 +644,56 @@ private:
                 m_backend.unlock();
                 continue;
             }
+            TicToc t_lag_cap_hold;  // [SW1-2155 E-4] proc_p90 — m_backend 를 쥔 동안(판단·processImage·발행)의 벽시계
+
+            // [SW1-2155 E-4] 밀림 상한 — 꺼낸 프레임이 상한보다 오래됐으면 건너뛰고 줄의 더 새 프레임으로(끄면 셈만).
+            //   m_backend 를 쥔 뒤라 solver_flag 가 판단 도중 안 바뀐다(트래커 재시작 길도 m_backend 를 쥐고 바꾼다).
+            //   줄 엿보기·꺼내기는 m_feature 를 한 번 쥔 안에서 함께 한다 — 잠금 순서 m_backend → m_feature(consumeResetRequest 와 같음).
+            const bool lag_cap_nonlinear = estimator.solver_flag == Estimator::NON_LINEAR;
+            {
+                lag_cap::TakeContext ctx;
+                ctx.cap_cfg          = LAG_CAP_S;
+                ctx.nonlinear        = lag_cap_nonlinear;
+                ctx.resetting        = estimator.reset_request_.load();
+                ctx.last_processed_t = lag_cap_last_processed_t_;
+                lag_cap_events_.clear();
+                lag_cap_decisions_.clear();
+                {
+                    std::lock_guard<std::mutex> feature_lock(m_feature);
+                    lag_cap::takeFreshest(
+                        feature_buf, feature_msg, q_at_pop, ctx,
+                        [](const auto &m) { return rclcpp::Time(m.first.first.stamp).seconds(); },
+                        [this](double header_t) { return estimator.lagPop(header_t); },
+                        [this](const lag_cap::FrameInfo &fi)
+                        {
+                            lag_cap::Monitor::Output out = lag_cap_mon_.onDecision(fi, LAG_CAP_S);
+                            if (out.window_done || out.run.started || out.run.ended)
+                                lag_cap_events_.push_back(out);
+                            if (lag_cap::logsDecision(fi))
+                                lag_cap_decisions_.push_back(fi);
+                        });
+                }
+                // 줄 잠금을 놓은 뒤 찍는다(트래커가 줄에 넣는 걸 로그 쓰기 동안 막지 않게). 로거는 한 번만 만든다(E-2 와 같음).
+                static const rclcpp::Logger lag_cap_logger = rclcpp::get_logger("vins_lag_cap");
+                // 판단 줄(DEBUG, 기본 INFO 에선 안 나오고 글자도 안 만든다) — under_cap 이 아닌 판단만, 판단 순서대로
+                for (const lag_cap::FrameInfo &fi : lag_cap_decisions_)
+                    RCLCPP_DEBUG(lag_cap_logger, "%s", lag_cap::decisionLine(fi).c_str());
+                for (const lag_cap::Monitor::Output &out : lag_cap_events_)
+                {
+                    if (out.window_done)
+                        RCLCPP_INFO(lag_cap_logger, "%s", lag_cap::windowLine(out.window).c_str());
+                    if (out.run.ended)
+                        RCLCPP_INFO(lag_cap_logger, "%s",
+                                    lag_cap::runEndLine(out.run.end_t, out.run.len_s, out.run.count).c_str());
+                    if (out.run.started)
+                        RCLCPP_INFO(lag_cap_logger, "%s",
+                                    lag_cap::runStartLine(out.run.start_t, out.run.start_L, out.run.start_q).c_str());
+                }
+            }
+            const double lag_cap_header_t = rclcpp::Time(feature_msg.first.first.stamp).seconds();
+            // 처리 사진 사이 헤더 간격 — NON_LINEAR 일 때만 센다(재시작을 건넌 간격은 E-4 와 무관)
+            const double lag_cap_gap_s = lag_cap_nonlinear ? lag_cap_header_t - lag_cap_last_processed_t_
+                                                           : std::numeric_limits<double>::quiet_NaN();
 
             sensor_msgs::msg::PointCloud::ConstSharedPtr relo_msg = nullptr;
             while (!relo_buf.empty())
@@ -694,6 +753,8 @@ private:
 
             TicToc t_processImage;
             estimator.processImage(feature_msg.second, feature_msg.first.first);
+            // [SW1-2155 E-4] 간격 지킴의 '마지막 처리 프레임' — processImage 를 부를 때마다(INITIAL 포함) 갱신
+            lag_cap_last_processed_t_ = lag_cap_header_t;
 
             std_msgs::msg::Header header = feature_msg.first.first;
             header.frame_id              = "map";
@@ -703,6 +764,7 @@ private:
             if (relo_msg != nullptr)
                 pubRelocalization(estimator);
 
+            lag_cap_mon_.onProcessed(lag_cap_gap_s, t_lag_cap_hold.toc() / 1000.0);  // toc 는 ms
             m_backend.unlock();
 
             if (SHOW_TRACK)

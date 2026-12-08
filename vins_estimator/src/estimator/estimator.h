@@ -33,6 +33,7 @@
 #include "../utility/reboot_seed.h"   // [SW1-1936] BridgeSnap·MotionGatedYaw 멤버
 #include "../utility/hf_image_gate.h"
 #include "../utility/hf_lag_gate.h"  // [SW1-2155 E-2] 밀림 문·[HF-LAG] 기록
+#include "../utility/lag_cap.h"      // [SW1-2155 E-4] 밀림 상한 — L_pop 계산
 #include "../utility/fail_cause.h"
 #include "stale_frame_gate.h"
 #include <cstdlib>
@@ -93,6 +94,12 @@ public:
     //   IMU 스레드가 latest_solve_time_ 의 NaN 을 보고 스스로 처음으로 돌린다.
     hf_lag_gate::PublishGate hf_lag_;
     hf_lag_gate::Monitor     hf_lag_mon_;
+    // [SW1-2155 E-4] 최신 IMU 시각 — inputIMU(IMU 콜백 스레드)가 쓰고 뒷단 스레드의 밀림 상한 판단이 읽는다. 처음 NaN(IMU 없음).
+    //   nodelet 의 옛 last_imu_t 는 IMU 콜백과 트래커(영상 불연속 때 0 으로)가 둘 다 쓰므로 따로 둔다. clearState 는 건드리지 않는다.
+    std::atomic<double> latest_imu_t_{std::numeric_limits<double>::quiet_NaN()};
+    double              latestImuT() const { return latest_imu_t_.load(); }
+    // 꺼낼 때 밀림 L_pop = 최신 IMU 시각 − (헤더 + td). td 를 읽으므로 m_backend 를 쥔 뒷단 스레드에서만 부른다.
+    double lagPop(double header_t) const { return lag_cap::lagPop(latestImuT(), header_t, td); }
     // [SW1-1883] 창 분단 판정(진단) — 슬롯 1..frame_count 중 IMU 사전적분 sum_dt가 max_dt_s를 넘는 첫 슬롯(없으면 -1).
     //   양수면 최적화·marg가 그 구간 factor를 빼서 창이 끊긴 상태. MARG-GUARD 로그 정보용.
     int  preintGapSlot(double max_dt_s) const;

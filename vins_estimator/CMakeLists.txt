@@ -272,6 +272,9 @@ if(BUILD_TESTING)
   # [SW1-2155 E-2] 밀림 문 판정·그림자 문·60 s 창 셈·[HF-LAG] 줄 형식 — 헤더 단독 순수 함수 테스트
   ament_add_gtest(test_hf_lag_gate test/test_hf_lag_gate.cpp)
 
+  # [SW1-2155 E-4] 밀림 상한 사유 진리표·줄 도우미(가짜 줄)·60 s 창 셈·[LAG-CAP] 줄 형식 — 헤더 단독 순수 함수 테스트
+  ament_add_gtest(test_lag_cap test/test_lag_cap.cpp)
+
   # [SW1-1964] 영상 속도 제한기 — 재시작 때 시간 기준·받은 사진 수 함께 리셋(재시작 뒤 영구 정지 재발 방지)
   ament_add_gtest(test_frontend_rate_limiter test/test_frontend_rate_limiter.cpp)
   target_compile_definitions(test_frontend_rate_limiter PRIVATE
@@ -324,6 +327,11 @@ if(BUILD_TESTING)
   target_compile_definitions(test_hf_lag_gate_wiring PRIVATE
     VINS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
   target_link_libraries(test_hf_lag_gate_wiring vins_lib)
+  # [SW1-2155 E-4] lag_cap_s 읽기 + 건너뛴 프레임 표본이 다음 처리 프레임에 다 들어감 + L_pop = latest_imu_t_ − (헤더 + td) — 실물 Estimator
+  ament_add_ros_isolated_gtest(test_lag_cap_wiring test/test_lag_cap_wiring.cpp)
+  target_compile_definitions(test_lag_cap_wiring PRIVATE
+    VINS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+  target_link_libraries(test_lag_cap_wiring vins_lib)
 
   # [SW1-1948] 설치본(share)에 config 가 실제로 들어가고 launch 기본값이 그 파일을 가리키는지 — colcon test 는 install 뒤라 share 를 직접 본다
   find_package(ament_cmake_pytest REQUIRED)

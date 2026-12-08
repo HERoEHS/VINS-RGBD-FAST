@@ -4185,6 +4185,8 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration,
     // imu_predict_buf.push(
     //     make_pair(t, make_pair(linearAcceleration, angularVelocity)));
     m_imu.unlock();
+    // [SW1-2155 E-4] 밀림 상한 판단(뒷단 스레드)이 읽는 최신 IMU 시각 — 판단만 쓰고 이 함수의 동작에는 영향 없다
+    latest_imu_t_.store(t);
 
     // [SW1-2155 E-2] 감시(60 s 창·밀림 문) 입력용 상태 — 예측 블록 조건은 아래에서 블록 바로 앞에 다시 읽는다.
     const bool non_linear = solver_flag == Estimator::SolverFlag::NON_LINEAR;

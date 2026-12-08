@@ -2,6 +2,7 @@
 #include "extrinsic_override.h"
 #include "output_dir.h"
 #include "hf_lag_gate.h"
+#include "lag_cap.h"
 
 #include <stdexcept>
 
@@ -91,6 +92,7 @@ double IMU_GAP_MAX_S   = 1.0;  // [SW1-1883 후속] IMU 스탬프 간극 가드(
 double WHEEL_GAP_MAX_S = 0.0;  // [SW1-1883 후속] 휠 스탬프 간극 가드(기본 끔 — 녹화 중 CM 정지 오탐 회피)
 double HF_IMAGE_TIMEOUT_S = 1.0;  // [SW1-1959] 영상 끊김 시 HF 발행 중단(이미지 불연속 가드와 같은 1 s)
 double HF_LAG_MAX_S = 0.0;        // [SW1-2155 E-2] 밀림 문 — 키 부재 시 0(끔), 켤 값은 사용자 결정
+double LAG_CAP_S = 0.0;           // [SW1-2155 E-4] 밀림 상한 — 키 부재 시 0(끔), 켤 값은 재생 뒤 사용자 결정
 double POS_SLIDE_GUARD_THRESH = 0.05;
 double YAW_SLIDE_GUARD_STILL_THRESH = 0.1 * M_PI / 180.0;
 double POS_SLIDE_GUARD_STILL_THRESH = 0.005;
@@ -828,6 +830,20 @@ void readParameters(rclcpp::Node* node)
     RCLCPP_INFO(node->get_logger(), "HF_LAG_MAX_S: %.2f (0 = 끔 — 켜면 VINS 밀림이 이 값[s]을 넘는 동안 imu_propagate·HF TF 발행 중단, "
                 "값 − %.1f s 아래로 내려오면 재개. 그림자 문·[HF-LAG] 60 s 줄은 늘 남김)",
                 HF_LAG_MAX_S, hf_lag_gate::kReleaseMarginS);
+
+    // ===== [SW1-2155 E-4] 밀림 상한 — 조건문 밖, 매번 정한다(키가 없으면 0 = 끔) =====
+    //   0.3 미만은 끔으로 고친다: 평소 밀림(가운데 0.2~0.4 s)까지 건너뛰어 처리 사진이 크게 줄어든다.
+    LAG_CAP_S = fsSettings["lag_cap_s"].empty() ? 0.0 : (double)fsSettings["lag_cap_s"];
+    if (lag_cap::cfgNeedsWarn(LAG_CAP_S))
+    {
+        RCLCPP_WARN(node->get_logger(), "lag_cap_s(%.2f) 는 %.1f s 미만이라 끔으로 처리 — 평소 밀림까지 건너뛰게 된다",
+                    LAG_CAP_S, lag_cap::kMinCapS);
+        LAG_CAP_S = 0.0;
+    }
+    RCLCPP_INFO(node->get_logger(), "LAG_CAP_S: %.2f (0 = 끔 — 켜면 뒷단이 꺼낸 프레임의 밀림이 이 값[s]을 넘을 때 그 프레임을 "
+                "건너뛰고 더 새 프레임을 처리. 가장 새 프레임·초기화 중·처리 간격 %.1f s 넘김이면 처리. [LAG-CAP] 60 s 줄은 늘 남김, "
+                "끄면 그림자 상한 %.1f s 로 셈만)",
+                LAG_CAP_S, lag_cap::kGapKeepS, lag_cap::kShadowCapS);
 
     // ===== failureDetection 문턱 (SW1-1866 08-10, R1) =====
     //   ⚠️어떤 조건문 안에도 넣지 않는다 — 과거 정지 판정이 조건부 로드되는 남의 파라미터

@@ -122,3 +122,8 @@
 - 꺼서 함께 멈추는 것: `/vins_estimator/key_poses`·`camera_pose`·`camera_pose_visual`·`point_cloud`·`history_cloud`·`feature_img`,
   온라인 외부값 파일 `extrinsic_parameter.txt` 쓰기(`visualization.cpp:232`, estimate_extrinsic 1 이어도). edie9 안에서 이 토픽·파일을 코드로 받는 곳은 없다.
 - rviz 로 추적을 볼 때만 로봇 yaml 에서 1 로 바꾸고 VINS 를 다시 켠다(빌드 불필요).
+
+## 8. 이웃 — 밀림 상한(E-4)
+
+- 이 문은 "밀린 결과를 안 내보내는" 안전장치다. 밀림 자체를 묶는 뿌리 쪽 장치는 `lag_cap_s`(줄 앞의 오래된 프레임 건너뛰기) —
+  [LAG_CAP.md](LAG_CAP.md). 두 장치는 같은 시계(IMU 시각 − (프레임 헤더 + td))로 밀림을 잰다.
