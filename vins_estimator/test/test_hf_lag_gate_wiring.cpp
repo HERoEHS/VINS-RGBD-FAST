@@ -244,12 +244,12 @@ TEST(HfLagParam, MissingKeyIsZero)
     EXPECT_EQ(l->text.rfind("HF_LAG_MAX_S: 0.00 (0 = 끔", 0), 0u) << l->text;
 }
 
-TEST(HfLagParam, DeployedYamlIsZero)
+TEST(HfLagParam, DeployedYamlIsFive)
 {
-    // 저장소 기본값 — 켤 값은 사용자 결정 뒤 반장이 넣는다(DESIGN §5). 바꾸면 이 시험도 함께 바꾼다.
+    // 저장소 값 — 12-08 4호기 자동 모드 1분 기록을 보고 5.0 으로 켬(DESIGN §5). 바꾸면 이 시험도 함께 바꾼다.
     ReadConfig(kVioYaml);
-    EXPECT_DOUBLE_EQ(HF_LAG_MAX_S, 0.0);
-    EXPECT_EQ(FirstLog("hf_lag_max_s("), nullptr) << "0 은 경고 없이 끔";
+    EXPECT_DOUBLE_EQ(HF_LAG_MAX_S, 5.0);
+    EXPECT_EQ(FirstLog("hf_lag_max_s("), nullptr) << "5.0 은 1.0 이상이라 경고 없음";
 }
 
 TEST(HfLagParam, BelowOneIsOffWithWarning)
