@@ -91,7 +91,8 @@
 
 ## 4. 스위치 `lag_cap_s` (vio_edie.yaml)
 
-- 0 = 끔(**저장소 기본**, 지금과 같은 동작 — 새로 생기는 건 시작 줄과 60 s 줄뿐), 0.3 미만도 끔(시작 때 WARN), 키가 없으면 0.
+- **저장소 기본 1.0**(12-09 PC 재생 A/B 합격 뒤 사용자 결정 — 밀림 최대 14 s → 1.2 s, 정확도 손해 없음, 건너뜀 평균 6~11 %, 재초기화 예방은 확인 못 함;
+  `bag/analysis/vins_reinit_20261130/fix_lag_cap/replay/RESULT.md`). 0 = 끔(옛 동작 — 새로 생기는 건 시작 줄과 60 s 줄뿐), 0.3 미만도 끔(시작 때 WARN), 키가 없으면 0.
 - 시작 줄: `LAG_CAP_S: <값> (0 = 끔 — …)`.
 - 추천 1.0(재생 A/B 뒤 사용자 결정, DESIGN §4-2·§6). 0.5 는 더 세게 묶지만 더 많이 건너뛴다.
 - **되돌리기**: yaml `lag_cap_s: 0` + VINS 다시 켜기. 설치본 yaml 은 src 링크라 빌드 불필요.
@@ -115,6 +116,6 @@
   상한 + 1e-4 로 건너뛴 프레임의 찍힌 `skip_L_min`·시작 줄 `L_pop` 이 찍힌 `cap` 보다 큼(`PrintedSkipLMinExceedsPrintedCap`).
 - `test_lag_cap_wiring`(실물 Estimator, ros 격리): 건너뛴 프레임 구간의 IMU·바퀴 표본이 다음 처리 프레임 구간에 다 들어감
   (표본 수·dt 합·값×dt 합이 모두 처리한 쪽과 같음), `L_pop = latest_imu_t_ − (헤더 + td)`·IMU 없으면 NaN·clearState 가 안 지움,
-  `lag_cap_s` 키 없음 = 0·0.3 미만 = 끔 + WARN·값 유지·배포 yaml = 0(`DeployedYamlIsZero`)·시작 줄.
+  `lag_cap_s` 키 없음 = 0·0.3 미만 = 끔 + WARN·값 유지·배포 yaml = 1.0(`DeployedYamlIsOne`)·시작 줄.
 - nodelet `process()` 는 실행 파일 안이라 시험 대상 라이브러리에 없다 — 판단·꺼내기는 시험하는 `lag_cap::takeFreshest` 를 그대로 부르고,
   배선 시험은 같은 도우미 + 실물 `Estimator::lagPop`·`processImage` 로 뒷단 한 바퀴를 흉내 낸다. 실제 배선은 재생 R1~R3 로 확인한다.

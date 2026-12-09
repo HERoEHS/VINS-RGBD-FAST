@@ -1,7 +1,7 @@
 // [SW1-2155 E-4] 밀림 상한 연결부 — 실물 Estimator 로:
 //   ① 건너뛴 프레임 구간의 IMU·바퀴 표본이 다음 처리 프레임 구간에 빠짐없이·두 번 없이 들어가는지(표본 수·dt 합·값×dt 합),
 //   ② L_pop 이 inputIMU 가 갱신한 latest_imu_t_ − (헤더 + td) 와 같은지(IMU 없으면 NaN → 처리),
-//   ③ lag_cap_s 읽기(키 없음 = 0·0.3 미만 = 끔 + WARN·값 유지·배포 yaml = 0)와 시작 줄.
+//   ③ lag_cap_s 읽기(키 없음 = 0·0.3 미만 = 끔 + WARN·값 유지·배포 yaml = 1.0)와 시작 줄.
 //   nodelet 뒷단은 이 시험이 쓰는 lag_cap::takeFreshest·Estimator::lagPop 을 그대로 부른다(estimator_nodelet.cpp process()).
 #include <gtest/gtest.h>
 
@@ -330,9 +330,9 @@ TEST(LagCapParam, MissingKeyIsZero)
     EXPECT_FALSE(FirstLog("lag_cap_s(", &l)) << "키 없음은 경고 없음";
 }
 
-TEST(LagCapParam, DeployedYamlIsZero)
+TEST(LagCapParam, DeployedYamlIsOne)
 {
-    // 저장소 기본값 = 끔. 켜는 값은 재생 A/B 뒤 사용자 결정(DESIGN §6) — 바꾸면 이 시험도 함께 바꾼다.
+    // 저장소 기본값 = 1.0(12-09 재생 A/B 합격 뒤 사용자 결정, DESIGN §6) — 바꾸면 이 시험도 함께 바꾼다.
     std::ifstream in(kVioYaml);
     std::string   line;
     int           n_key = 0;
@@ -340,15 +340,15 @@ TEST(LagCapParam, DeployedYamlIsZero)
         if (line.rfind(kKey, 0) == 0)
         {
             ++n_key;
-            EXPECT_EQ(line, "lag_cap_s: 0");
+            EXPECT_EQ(line, "lag_cap_s: 1.0");
         }
     EXPECT_EQ(n_key, 1) << "배포 yaml 에 키가 한 줄 있어야 한다";
     ReadConfig(kVioYaml);
-    EXPECT_DOUBLE_EQ(LAG_CAP_S, 0.0);
+    EXPECT_DOUBLE_EQ(LAG_CAP_S, 1.0);
     LogLine l;
     EXPECT_FALSE(FirstLog("lag_cap_s(", &l));
     ASSERT_TRUE(FirstLog("LAG_CAP_S: ", &l));
-    EXPECT_EQ(l.text.rfind("LAG_CAP_S: 0.00 ", 0), 0u) << l.text;
+    EXPECT_EQ(l.text.rfind("LAG_CAP_S: 1.00 ", 0), 0u) << l.text;
 }
 
 TEST(LagCapParam, BelowMinIsOffWithWarning)
