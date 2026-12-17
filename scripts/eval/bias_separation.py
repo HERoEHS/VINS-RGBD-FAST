@@ -30,7 +30,7 @@
 라이브러리(import)로도, CLI로도 쓴다.
   CLI: python3 bias_separation.py <bag> <tum...> [--yaml <영점 기록 yaml>]
        (--extrinsic <yaml> | --rbc r11,r12,...,r33 | --rbc-legacy)  ← 회전 출처 중 정확히 하나 필수
-       영점 기록 = 로봇 ~/.edie/logs/imu_offsets/<UTC 시각>Z.yaml — 그 기동의 로그
+       영점 기록 = 로봇 데이터 폴더 logs/imu_offsets/<UTC 시각>Z.yaml(edieOS /var/lib/edie/data, Ubuntu ~/.edie) — 그 기동의 로그
        "[IMU-CALIB] 영점 기록: <경로>" 로 고른다(RTC 없어 이름 시각이 틀릴 수 있음, README 참고, #SW1-1959).
        궤적을 만든 실행의 카메라-IMU 회전을 준다: 새 궤적은 --extrinsic config/elp_stereo_edie/vio_edie.yaml
        (또는 그 실행이 기록 폴더에 쓴 extrinsic_parameter.txt — show_track 1 일 때만 써짐), 옛 vio_edie.yaml 로 만든 궤적은 --rbc-legacy.
@@ -292,7 +292,8 @@ def main():
     ap = argparse.ArgumentParser(description='정지 자세 오차 bias/자세 분리 (SW1-1837)')
     ap.add_argument('bag')
     ap.add_argument('tums', nargs='+')
-    ap.add_argument('--yaml', default=None, help='이 녹화 부팅의 영점 기록 ~/.edie/logs/imu_offsets/<UTC시각>Z.yaml — 레벨링 각↔p 교차검증')
+    ap.add_argument('--yaml', default=None, help='이 녹화 부팅의 영점 기록 <데이터 폴더>/logs/imu_offsets/<UTC시각>Z.yaml '
+                    '(edieOS /var/lib/edie/data, Ubuntu ~/.edie) — 레벨링 각↔p 교차검증')
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--extrinsic', metavar='YAML',
                    help='그 궤적을 만든 카메라-IMU 회전 파일 (vio_edie.yaml 또는 extrinsic_parameter.txt)')

@@ -41,7 +41,7 @@ source /opt/ros/humble/setup.bash
 # 새 궤적(현재 vio_edie.yaml 기준)
 python3 scripts/eval/bias_separation.py ~/ros2_ws/bag/<bag> gv_r1.tum gv_r2.tum gv_r3.tum \
   --extrinsic config/elp_stereo_edie/vio_edie.yaml \
-  --yaml ~/.edie/logs/imu_offsets/<녹화 직전 부팅의 UTC 시각>Z.yaml
+  --yaml <데이터 폴더>/logs/imu_offsets/<녹화 직전 부팅의 UTC 시각>Z.yaml   # edieOS /var/lib/edie/data, Ubuntu ~/.edie
 # 옛 vio_edie.yaml 로 만든 궤적
 python3 scripts/eval/bias_separation.py ~/ros2_ws/bag/<bag> old_r1.tum \
   --rbc-legacy
@@ -50,8 +50,8 @@ python3 scripts/eval/bias_separation.py ~/ros2_ws/bag/<bag> old_r1.tum \
 (`/vins_estimator/camera_pose` 는 카메라 자세라 몸체 자세로 바꿀 때 필요). `estimate_extrinsic: 1` 이면 VINS 가
 회전을 조금씩 고치므로, 그 실행이 기록 폴더에 쓴 `extrinsic_parameter.txt` 가 있으면 `--extrinsic` 로 그것을
 주는 게 가장 가깝다(이 파일은 `show_track: 1` 일 때만 써진다 — `publish_camera_pose` 만 켠 실행에는 없으니 그때는 `vio_edie.yaml`). `--rbc` 는 9개를 쉼표로 직접 줄 때만 쓴다.
-`--yaml` 에는 **그 녹화를 한 IMU 노드 기동의 영점 기록**을 준다 — 로봇의 `~/.edie/logs/imu_offsets/`
-(환경변수 `EDIE_IMU_OFFSET_LOG_DIR` 로 바뀔 수 있음)에 노드가 뜰 때마다 UTC 시각 이름(`YYYY-MM-DD_HH-MM-SSZ.yaml`,
+`--yaml` 에는 **그 녹화를 한 IMU 노드 기동의 영점 기록**을 준다 — 로봇의 `<데이터 폴더>/logs/imu_offsets/`
+(edieOS 서비스 `/var/lib/edie/data`, Ubuntu `~/.edie` — 환경변수 `EDIE_IMU_OFFSET_LOG_DIR` 이 있으면 그 자리)에 노드가 뜰 때마다 UTC 시각 이름(`YYYY-MM-DD_HH-MM-SSZ.yaml`,
 같은 초면 `_1`…)으로 하나씩 남고 최근 30개만 유지된다.
 - **가장 확실한 방법**: 그 기동의 노드 로그 `[IMU-CALIB] 영점 기록: <경로>` 에 찍힌 파일을 쓴다.
 - 로그가 없으면: bag 시작 시각을 **UTC 로 바꿔서**(`ros2 bag info` 는 현지 시각) 그보다 이름이 앞선 기록 중 가장 늦은 것.
