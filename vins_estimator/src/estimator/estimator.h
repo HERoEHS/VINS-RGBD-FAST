@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -140,7 +141,13 @@ public:
     void   trimInputBuffersBefore(double cutoff_t);
     std::size_t imuBufferSize();
     // 트래커 스레드가 원자 깃발로 요청만 세운다 — 실제 warmup_gate_.setStrict() 는 processIMU 가 소비
-    void   armRestWakeStrictInit(double now);
+    void   armRestWake(double t_data, bool strict);
+    // 들림 토픽 콜백(노드 실행기 스레드)이 잠금 없이 저장 — processIMU(백엔드)가 읽는다
+    void   noteLiftInfo(int info, int64_t steady_ns)
+    {
+        lift_info_.store(info);
+        lift_recv_ns_.store(steady_ns);
+    }
     // [REBOOT-SEED] 로그 줄 끝에 " 까닭=<tag>" 를 붙인다. nullptr/"" 이면 붙이지 않는다.
     void   setSeedReasonTag(const char* tag);
     // [SW1-2155 후속] [INIT-DIAG] 진단 줄 — 동작 무변경(기록만). 첫 자세·init 끝마다 한 줄, 표본은 INITIAL 동안만.
@@ -318,7 +325,10 @@ public:
     std::atomic<bool>   rest_strict_request_{false};
     std::atomic<double> rest_strict_now_{0.0};
     std::atomic<bool>   rest_wake_pending_{false};
-    std::atomic<double> rest_wake_t_{0.0};
+    std::atomic<double> rest_wake_t_{0.0};         // 깬 자료 시각
+    std::atomic<double> rest_wake_steady_s_{0.0};  // 깬 벽(steady) 시각
+    std::atomic<int>     lift_info_{static_cast<int>(rest_pause::LiftInfo::kUnknown)};
+    std::atomic<int64_t> lift_recv_ns_{0};         // 마지막 들림 수신 steady ns (0 = 받은 적 없음)
     std::string         seed_reason_tag_;
     std::atomic<bool> leg_gate_active_now_{false};  // 다리 이벤트 진행 중(게이트 표본 입력, inputLegState 갱신)
     bool warmup_fallback_logged_{false};   // 저신뢰(폴백) init 경고 1회

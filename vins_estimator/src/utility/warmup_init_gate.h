@@ -74,9 +74,11 @@ public:
         strict_wait_max_s_ = wait_max_s;
     }
     bool strictActive() const { return strict_on_; }
-    bool strictHoldsStill(bool imu_still, double t) const
+    // 들림 상태인 동안 대기 시계를 지금 자료 시각으로 다시 시작한다(엄격 모드가 켜져 있을 때만).
+    void restartStrictClock(double t)
     {
-        return strict_on_ && (t - strict_start_t_) <= strict_wait_max_s_ && !imu_still;
+        if (strict_on_)
+            strict_start_t_ = t;
     }
 
     // 엄격 모드: 정지 표본은 wheel_still && leg_stable && imu_still 일 때만 세고,

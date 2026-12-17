@@ -115,6 +115,8 @@ double      REST_PAUSE_STALE_S           = 2.0;
 double      REST_PAUSE_ENTER_HOLD_S      = 2.0;
 double      REST_PAUSE_SEED_MAX_AGE_S    = 60.0;
 double      REST_PAUSE_BUFFER_KEEP_S     = 10.0;
+std::string REST_PAUSE_LIFT_TOPIC        = "/edie/localization/lift";
+double      REST_PAUSE_LIFT_STALE_S      = 3.0;
 int         REST_PAUSE_INIT_IMU_STILL    = 1;
 double      REST_PAUSE_INIT_WAIT_MAX_S   = 10.0;
 double      REST_PAUSE_IMU_STILL_WINDOW_S    = 0.5;
@@ -1037,6 +1039,11 @@ void readParameters(rclcpp::Node* node)
                                     ? 60.0 : (double)fsSettings["rest_pause_seed_max_age_s"];
     REST_PAUSE_BUFFER_KEEP_S = fsSettings["rest_pause_buffer_keep_s"].empty()
                                    ? 10.0 : (double)fsSettings["rest_pause_buffer_keep_s"];
+    REST_PAUSE_LIFT_TOPIC = "/edie/localization/lift";
+    if (!fsSettings["rest_pause_lift_topic"].empty())
+        fsSettings["rest_pause_lift_topic"] >> REST_PAUSE_LIFT_TOPIC;
+    REST_PAUSE_LIFT_STALE_S = fsSettings["rest_pause_lift_stale_s"].empty()
+                                  ? 3.0 : (double)fsSettings["rest_pause_lift_stale_s"];
     REST_PAUSE_INIT_IMU_STILL = fsSettings["rest_pause_init_imu_still"].empty()
                                     ? 1 : (int)fsSettings["rest_pause_init_imu_still"];
     REST_PAUSE_INIT_WAIT_MAX_S = fsSettings["rest_pause_init_wait_max_s"].empty()
@@ -1050,12 +1057,14 @@ void readParameters(rclcpp::Node* node)
                                        ? 0.05 : (double)fsSettings["rest_pause_imu_still_gyr_max"];
     RCLCPP_INFO(node->get_logger(),
                 "REST_PAUSE: %s topic=%s stale=%.2fs hold=%.2fs seed_max_age=%.1fs keep=%.1fs "
-                "init_imu_still=%d wait_max=%.1fs imu_window=%.2fs acc_std=%.3f gyr_max=%.3f",
+                "init_imu_still=%d wait_max=%.1fs imu_window=%.2fs acc_std=%.3f gyr_max=%.3f "
+                "lift_topic=%s lift_stale=%.2fs",
                 REST_PAUSE_ENABLE ? "켬" : "끔(기본)", REST_PAUSE_TOPIC.c_str(), REST_PAUSE_STALE_S,
                 REST_PAUSE_ENTER_HOLD_S, REST_PAUSE_SEED_MAX_AGE_S, REST_PAUSE_BUFFER_KEEP_S,
                 REST_PAUSE_INIT_IMU_STILL, REST_PAUSE_INIT_WAIT_MAX_S,
                 REST_PAUSE_IMU_STILL_WINDOW_S, REST_PAUSE_IMU_STILL_ACC_STD_MAX,
-                REST_PAUSE_IMU_STILL_GYR_MAX);
+                REST_PAUSE_IMU_STILL_GYR_MAX, REST_PAUSE_LIFT_TOPIC.c_str(),
+                REST_PAUSE_LIFT_STALE_S);
 
     fsSettings.release();
 }

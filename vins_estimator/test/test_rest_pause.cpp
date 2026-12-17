@@ -1,5 +1,5 @@
 // [SW1-2304] 충전 중 쉬기(rest pause) 순수 로직 시험 — 헤더 단독(ROS·Eigen 없음)
-//   설계: ~/ros2_ws/bag/analysis/vins_rest_pause_20261217/DESIGN_v0.3.md §2
+//   설계: ~/ros2_ws/bag/analysis/vins_rest_pause_20261217/DESIGN_v0.4.md §2
 #include <gtest/gtest.h>
 
 #include <queue>
@@ -8,6 +8,7 @@
 #include "../src/utility/rest_pause.h"
 
 using rest_pause::ImuStillWindow;
+using rest_pause::LiftInfo;
 using rest_pause::RestPauseDecider;
 
 namespace
@@ -89,39 +90,47 @@ TEST(RestPauseDecider, AlternatingRestAwakeNeverPauses)
 // ── ② 들어가기 판정 ─────────────────────────────────────────────────────────
 TEST(RestPauseEntry, InitialRejected)
 {
-    const auto r = rest_pause::decideRestPauseEntry(false, true, true, 1.0, true, 60.0);
+    const auto r = rest_pause::decideRestPauseEntry(true, false, true, true, 1.0, true, 60.0);
     EXPECT_FALSE(r.allowed);
     EXPECT_STREQ(r.reason, "initial");
 }
 
 TEST(RestPauseEntry, NoSeedRejected)
 {
-    const auto r = rest_pause::decideRestPauseEntry(true, false, false, 0.0, false, 60.0);
+    const auto r = rest_pause::decideRestPauseEntry(true, true, false, false, 0.0, false, 60.0);
     EXPECT_FALSE(r.allowed);
     EXPECT_STREQ(r.reason, "no_seed");
 }
 
 TEST(RestPauseEntry, StaleSeedRejected)
 {
-    const auto r = rest_pause::decideRestPauseEntry(true, true, true, 100.0, false, 60.0);
+    const auto r = rest_pause::decideRestPauseEntry(true, true, true, true, 100.0, false, 60.0);
     EXPECT_FALSE(r.allowed);
     EXPECT_STREQ(r.reason, "stale_seed");
 }
 
 TEST(RestPauseEntry, FreshCleanPoseAllowed)
 {
-    const auto r = rest_pause::decideRestPauseEntry(true, true, true, 10.0, false, 60.0);
+    const auto r = rest_pause::decideRestPauseEntry(true, true, true, true, 10.0, false, 60.0);
     EXPECT_TRUE(r.allowed);
 }
 
 TEST(RestPauseEntry, AnchorAloneAllowed)
 {
     // 정화 pose 가 없어도 앵커가 유효하면 허용
-    const auto r = rest_pause::decideRestPauseEntry(true, true, false, 0.0, true, 60.0);
+    const auto r = rest_pause::decideRestPauseEntry(true, true, true, false, 0.0, true, 60.0);
     EXPECT_TRUE(r.allowed);
     // 정화 pose 가 낡아도 앵커가 유효하면 허용
-    const auto r2 = rest_pause::decideRestPauseEntry(true, true, true, 100.0, true, 60.0);
+    const auto r2 = rest_pause::decideRestPauseEntry(true, true, true, true, 100.0, true, 60.0);
     EXPECT_TRUE(r2.allowed);
+}
+
+TEST(RestPauseEntry, SeedOffRejectedFirst)
+{
+    // 시드 계승이 꺼져 있으면 다른 조건(initial 등)보다 먼저 seed_off 로 거부
+    const auto r = rest_pause::decideRestPauseEntry(false, false, true, true, 1.0, true, 60.0);
+    EXPECT_FALSE(r.allowed);
+    EXPECT_STREQ(r.reason, "seed_off");
 }
 
 // ── ③ TrimOlderThan ─────────────────────────────────────────────────────────
@@ -196,8 +205,103 @@ TEST(ImuStillWindow, RotatingNotStill)
     EXPECT_FALSE(w.still());
 }
 
+TEST(ImuStillWindow, TooFewSamplesNotStillEvenIfWindowCovered)
+{
+    ImuStillWindow w;  // min_samples 기본 20
+    addImu(w, 0.0, 9.8, 0.0);
+    addImu(w, 0.5, 9.8, 0.0);  // 경계 표본 2개로 창(0.5 s)을 덮어도 표본이 모자라 거짓
+    EXPECT_FALSE(w.still());
+}
+
+// ── ⑤ 들림 정보 ─────────────────────────────────────────────────────────────
+TEST(LiftInfoJson, ParsesThreeStatesWithAndWithoutSpaces)
+{
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\":\"GROUNDED\"}"), LiftInfo::kGrounded);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\":\"LIFTED\"}"), LiftInfo::kLifted);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\": \"SETTLING\"}"), LiftInfo::kSettling);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{ \"session\": \"x\", \"state\" : \"LIFTED\" }"),
+              LiftInfo::kLifted);
+}
+
+TEST(LiftInfoJson, MissingKeyOrBrokenTextIsUnknown)
+{
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"foo\":\"GROUNDED\"}"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\":\"BOGUS\"}"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\": 1}"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\":"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\": \"LIFTED"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("not json"), LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson(""), LiftInfo::kUnknown);
+}
+
+TEST(LiftHoldsStrict, OnlyFreshLiftedOrSettling)
+{
+    EXPECT_TRUE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, true, 1.0, 3.0));
+    EXPECT_TRUE(rest_pause::LiftHoldsStrict(LiftInfo::kSettling, true, 3.0, 3.0));
+    EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kGrounded, true, 1.0, 3.0));
+    EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kUnknown, true, 1.0, 3.0));
+    EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, true, 3.01, 3.0));
+    EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, false, 0.0, 3.0));
+    EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kSettling, false, 1.0, 3.0));
+}
+
+// ── ⑥ 프레임 처리 판정 ───────────────────────────────────────────────────────
+TEST(DecideRestFrame, TruthTable)
+{
+    using rest_pause::DecideRestFrame;
+    using rest_pause::RestFrameAction;
+    // paused=true: want=true -> kDrop, want=false -> kWake (재시도 깃발 무관)
+    EXPECT_EQ(DecideRestFrame(true, true, true), RestFrameAction::kDrop);
+    EXPECT_EQ(DecideRestFrame(true, true, false), RestFrameAction::kDrop);
+    EXPECT_EQ(DecideRestFrame(true, false, true), RestFrameAction::kWake);
+    EXPECT_EQ(DecideRestFrame(true, false, false), RestFrameAction::kWake);
+    // paused=false: want=true 는 시도 가능할 때만 kTryEnter
+    EXPECT_EQ(DecideRestFrame(false, true, true), RestFrameAction::kTryEnter);
+    EXPECT_EQ(DecideRestFrame(false, true, false), RestFrameAction::kNormal);
+    EXPECT_EQ(DecideRestFrame(false, false, true), RestFrameAction::kNormal);
+    EXPECT_EQ(DecideRestFrame(false, false, false), RestFrameAction::kNormal);
+}
+
+// ── ⑦ 거부 로그 스로틀 ───────────────────────────────────────────────────────
+TEST(ShouldLogReject, FirstRejectLogs)
+{
+    EXPECT_TRUE(rest_pause::ShouldLogReject("initial", "", 100.0, 0.0));
+}
+
+TEST(ShouldLogReject, SameReasonThrottledWithin60s)
+{
+    EXPECT_FALSE(rest_pause::ShouldLogReject("initial", "initial", 159.9, 100.0));
+}
+
+TEST(ShouldLogReject, SameReasonLogsAfter60s)
+{
+    EXPECT_TRUE(rest_pause::ShouldLogReject("initial", "initial", 160.0, 100.0));
+}
+
+TEST(ShouldLogReject, ChangedReasonLogsImmediately)
+{
+    EXPECT_TRUE(rest_pause::ShouldLogReject("no_seed", "initial", 101.0, 100.0));
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+// [SW1-2304] 긴 공백 뒤 옛 경계 표본 + 새 표본 몇 개로 정지(참)가 나오면 안 된다
+TEST(ImuStillWindow, GapClearsWindowSoOldBoundaryDoesNotCover)
+{
+    rest_pause::ImuStillWindow w;
+    for (int i = 0; i <= 200; ++i)  // 0~1 s, 200 Hz 정지 → 참
+        w.add(i * 0.005, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);
+    EXPECT_TRUE(w.still());
+    for (int i = 0; i < 25; ++i)  // 5 s 공백 뒤 0.12 s 분량만 → 창(0.5 s)을 못 덮었으니 거짓
+        w.add(6.0 + i * 0.005, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);
+    EXPECT_FALSE(w.still());
+    for (int i = 25; i <= 120; ++i)  // 공백 뒤로 0.6 s 채우면 다시 참
+        w.add(6.0 + i * 0.005, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);
+    EXPECT_TRUE(w.still());
+    w.add(5.0, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);  // 시각 역행 → 비움
+    EXPECT_FALSE(w.still());
 }

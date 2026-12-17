@@ -130,6 +130,20 @@ public:
                     rest_msg_is_rest_.store(msg->data == "rest");
                     rest_msg_recv_ns_.store(steadyNowNs());
                 });
+            if (REST_PAUSE_INIT_IMU_STILL)
+            {
+                sub_lift = create_subscription<std_msgs::msg::String>(
+                    REST_PAUSE_LIFT_TOPIC,
+                    rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local(),
+                    [this](std_msgs::msg::String::ConstSharedPtr msg)
+                    {
+                        if (!msg) return;
+                        // 들림 정보도 원자 두 개만 저장한다(잠금 없음)
+                        const rest_pause::LiftInfo info =
+                            rest_pause::LiftInfoFromJson(msg->data);
+                        estimator.noteLiftInfo(static_cast<int>(info), steadyNowNs());
+                    });
+            }
             rest_pause_timer_ = create_wall_timer(std::chrono::milliseconds(200),
                                                   std::bind(&EstimatorNode::rest_pause_tick, this));
             RCLCPP_INFO(get_logger(), "[REST-PAUSE] 켬 — 구독 토픽=%s", REST_PAUSE_TOPIC.c_str());
@@ -170,6 +184,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr          sub_depth;
     // [SW1-2304] 충전 중 쉬기 — 신호 구독·0.2 s 판단 타이머·원자 깃발
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_rest_mode;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_lift;
     rclcpp::TimerBase::SharedPtr                           rest_pause_timer_;
     rest_pause::RestPauseDecider                           rest_decider_;
     std::atomic<bool>    want_pause_{false};
@@ -179,7 +194,9 @@ private:
     std::atomic<bool>    rest_wake_awake_{false};
     std::atomic<double>  rest_pause_start_steady_s_{0.0};
     double               next_rest_log_s_{0.0};      // 타이머 스레드 전용
-    double               rest_reject_last_log_s_{0.0};  // 트래커 스레드 전용(60 s 스로틀)
+    double               rest_reject_last_log_s_{0.0};  // 트래커 스레드 전용(같은 까닭 60 s 스로틀)
+    std::string          rest_reject_last_why_;          // 트래커 스레드 전용 — 까닭이 바뀌면 바로 로그
+    double               rest_entry_last_attempt_s_{-1.0};  // 트래커 스레드 전용 — 거부 뒤 1 s 재시도 제한
 
     queue<sensor_msgs::msg::Image::ConstSharedPtr> img_buf;
     queue<sensor_msgs::msg::Image::ConstSharedPtr> depth_buf;
@@ -502,101 +519,126 @@ private:
                 // [SW1-2304] 충전 중 쉬기 — 짝을 꺼낸 직후, tracker_reset_request_·first_image_flag·끊김 검사보다 앞.
                 //   쉬는 동안 버리는 프레임은 last_image_time·last_image_arrival_·rate_limiter_ 를 바꾸지 않는다(§2.3 불변식).
                 const bool rest_want = want_pause_.load();
-                if (paused_.load())
+                double     rest_now_s = 0.0;
+                rest_pause::RestFrameAction rest_action = rest_pause::RestFrameAction::kNormal;
+                if (REST_PAUSE_ENABLE)
                 {
-                    if (rest_want)
-                        continue;  // 쉬는 중 — 이 짝은 그냥 버린다
-
-                    // 깨기 — 이 짝은 버리지 않고 아래로 흘려보내 끊김 검사가 기존 재시작 길을 타게 한다(§2.4).
-                    paused_.store(false);
-                    // 멈춘 지 1 s 안에 깨도(영상 간격 < 1 s) 끊김 검사 재시작 길을 반드시 타게 한다 — 트래커 리셋·바퀴
-                    //   rebase·last_imu_t 정리를 빠뜨리지 않으려고(멈출 때 clearState 는 이미 됨, 시드 재캡처는 INITIAL 이라 없음).
-                    last_image_time = 0;
-                    if (REST_PAUSE_INIT_IMU_STILL)
-                        estimator.armRestWakeStrictInit(time_color);
-                    RCLCPP_INFO(get_logger(), "[REST-PAUSE] 재개 쉰 %.1f s 까닭=%s",
-                                steadyNowS() - rest_pause_start_steady_s_.load(),
-                                rest_wake_awake_.load() ? "awake" : "stale");
+                    rest_now_s = steadyNowS();
+                    const bool retry_ok =
+                        rest_entry_last_attempt_s_ < 0.0 ||
+                        (rest_now_s - rest_entry_last_attempt_s_) >= 1.0;
+                    rest_action = rest_pause::DecideRestFrame(paused_.load(), rest_want, retry_ok);
                 }
-                else if (rest_want)
+                bool rest_waking = false;
+                switch (rest_action)
                 {
-                    // 멈추기 — m_backend → m_feature → m_buf 순서(하나씩 잡고 푼다), 백엔드와 같은 순서.
-                    bool        paused_ok  = false;
-                    bool        rejected   = false;
-                    const char *reject_why = "";
-                    const char *seed_src   = "";
-                    double      seed_age_s = 0.0;
-                    double      seed_x = 0.0, seed_y = 0.0, seed_yaw_deg = 0.0;
-
-                    m_backend.lock();
+                    case rest_pause::RestFrameAction::kDrop:
+                        continue;  // 쉬는 중 — 이 짝은 그냥 버린다
+                    case rest_pause::RestFrameAction::kWake:
                     {
-                        const double now_t       = time_color;
-                        const bool   nonlinear   = estimator.solver_flag == Estimator::NON_LINEAR;
-                        const bool   has_clean   = estimator.cleanPoseT() >= 0.0;
-                        const double clean_age_s = has_clean ? now_t - estimator.cleanPoseT() : 0.0;
-                        const bool   anchor_ok   = estimator.anchorSeedValid();
-                        const bool   seed_mater  = has_clean || anchor_ok;
-                        const rest_pause::EntryDecision entry = rest_pause::decideRestPauseEntry(
-                            nonlinear, seed_mater, has_clean, clean_age_s, anchor_ok,
-                            REST_PAUSE_SEED_MAX_AGE_S);
-                        if (!entry.allowed)
+                        // 깨기 — 이 짝은 버리지 않고 아래로 흘려보내 끊김 검사가 기존 재시작 길을 타게 한다(§2.4).
+                        rest_waking = true;
+                        paused_.store(false);
+                        // 멈춘 순간 걸린 IMU 간극 재시작 요청이 남아 있으면 깸 프레임이 first_image 블록으로 빠져
+                        //   끊김 길(clearState)을 건너뛰고, 쉬는 동안 남긴 10 s IMU 로 첫 자세를 잡는다.
+                        tracker_reset_request_.store(false);
+                        first_image_flag = false;
+                        // 멈춘 지 1 s 안에 깨도(영상 간격 < 1 s) 끊김 검사 재시작 길을 반드시 타게 한다 — 트래커 리셋·바퀴
+                        //   rebase·last_imu_t 정리를 빠뜨리지 않으려고(멈출 때 clearState 는 이미 됨, 시드 재캡처는 INITIAL 이라 없음).
+                        last_image_time = 0;
+                        arrival_gap_prev_ = hf_image_gate::kNoImageYet;  // 쉰 시간이 [HF-GATE] 최대 간격에 안 들어가게
+                        estimator.armRestWake(time_color, REST_PAUSE_INIT_IMU_STILL != 0);
+                        RCLCPP_INFO(get_logger(), "[REST-PAUSE] 재개 쉰 %.1f s 까닭=%s",
+                                    steadyNowS() - rest_pause_start_steady_s_.load(),
+                                    rest_wake_awake_.load() ? "awake" : "stale");
+                        break;
+                    }
+                    case rest_pause::RestFrameAction::kTryEnter:
+                    {
+                        // 멈추기 — m_backend → m_feature → m_buf 순서(하나씩 잡고 푼다), 백엔드와 같은 순서.
+                        bool        paused_ok  = false;
+                        bool        rejected   = false;
+                        const char *reject_why = "";
+                        const char *seed_src   = "";
+                        double      seed_age_s = 0.0;
+                        double      seed_x = 0.0, seed_y = 0.0, seed_yaw_deg = 0.0;
+
+                        m_backend.lock();
                         {
-                            rejected   = true;
-                            reject_why = entry.reason;
-                            estimator.setSeedReasonTag(nullptr);
-                        }
-                        else
-                        {
-                            // 시드 캡처 — 기존 이미지 불연속 경로(:458)와 같은 호출, 성공은 seedPending() 으로 본다
-                            estimator.setSeedReasonTag("rest");
-                            estimator.captureRebootSeed(estimator.Headers[estimator.frame_count]);
-                            if (!estimator.seedPending())
+                            const double now_t       = time_color;
+                            const bool   nonlinear   = estimator.solver_flag == Estimator::NON_LINEAR;
+                            const bool   has_clean   = estimator.cleanPoseT() >= 0.0;
+                            const double clean_age_s = has_clean ? now_t - estimator.cleanPoseT() : 0.0;
+                            const bool   anchor_ok   = estimator.anchorSeedValid();
+                            const bool   seed_mater  = has_clean || anchor_ok;
+                            const rest_pause::EntryDecision entry = rest_pause::decideRestPauseEntry(
+                                USE_REBOOT_POSE_SEED != 0, nonlinear, seed_mater, has_clean,
+                                clean_age_s, anchor_ok, REST_PAUSE_SEED_MAX_AGE_S);
+                            if (!entry.allowed)
                             {
                                 rejected   = true;
-                                reject_why = "no_seed";
+                                reject_why = entry.reason;
                                 estimator.setSeedReasonTag(nullptr);
                             }
                             else
                             {
-                                seed_src     = anchor_ok ? "앵커" : "정화pose";
-                                seed_age_s   = anchor_ok ? (now_t - estimator.anchor_latch_t_) : clean_age_s;
-                                seed_x       = estimator.seed_cap_P_.x();
-                                seed_y       = estimator.seed_cap_P_.y();
-                                seed_yaw_deg = estimator.seed_cap_yaw_ * 180.0 / M_PI;
-                                estimator.clearState();
-                                estimator.setParameter();
-                                m_feature.lock();
-                                while (!feature_buf.empty()) feature_buf.pop();
-                                m_feature.unlock();
-                                m_buf.lock();
-                                while (!img_buf.empty()) img_buf.pop();
-                                while (!depth_buf.empty()) depth_buf.pop();
-                                m_buf.unlock();
-                                paused_.store(true);
-                                rest_pause_start_steady_s_.store(steadyNowS());
-                                paused_ok = true;
+                                // 시드 캡처 — 기존 이미지 불연속 경로(:458)와 같은 호출, 성공은 seedPending() 으로 본다
+                                estimator.setSeedReasonTag("rest");
+                                estimator.captureRebootSeed(estimator.Headers[estimator.frame_count]);
+                                if (!estimator.seedPending())
+                                {
+                                    rejected   = true;
+                                    reject_why = "no_seed";
+                                    estimator.setSeedReasonTag(nullptr);
+                                }
+                                else
+                                {
+                                    seed_src     = anchor_ok ? "앵커" : "정화pose";
+                                    seed_age_s   = anchor_ok ? (now_t - estimator.anchor_latch_t_) : clean_age_s;
+                                    seed_x       = estimator.seed_cap_P_.x();
+                                    seed_y       = estimator.seed_cap_P_.y();
+                                    seed_yaw_deg = estimator.seed_cap_yaw_ * 180.0 / M_PI;
+                                    estimator.clearState();
+                                    estimator.setParameter();
+                                    m_feature.lock();
+                                    while (!feature_buf.empty()) feature_buf.pop();
+                                    m_feature.unlock();
+                                    m_buf.lock();
+                                    while (!img_buf.empty()) img_buf.pop();
+                                    while (!depth_buf.empty()) depth_buf.pop();
+                                    m_buf.unlock();
+                                    paused_.store(true);
+                                    rest_pause_start_steady_s_.store(steadyNowS());
+                                    paused_ok = true;
+                                }
                             }
                         }
-                    }
-                    m_backend.unlock();
+                        m_backend.unlock();
 
-                    if (rejected)
-                    {
-                        const double ns = steadyNowS();
-                        if (rest_reject_last_log_s_ <= 0.0 ||
-                            ns - rest_reject_last_log_s_ >= 60.0)
+                        if (rejected)
                         {
-                            rest_reject_last_log_s_ = ns;
-                            RCLCPP_WARN(get_logger(), "[REST-PAUSE] 거부 까닭=%s", reject_why);
+                            const double ns = steadyNowS();
+                            rest_entry_last_attempt_s_ = ns;
+                            if (rest_pause::ShouldLogReject(reject_why, rest_reject_last_why_,
+                                                            ns, rest_reject_last_log_s_))
+                            {
+                                rest_reject_last_log_s_ = ns;
+                                rest_reject_last_why_   = reject_why;
+                                RCLCPP_WARN(get_logger(), "[REST-PAUSE] 거부 까닭=%s", reject_why);
+                            }
                         }
+                        if (paused_ok)
+                        {
+                            RCLCPP_INFO(get_logger(),
+                                        "[REST-PAUSE] 멈춤 시드=%s 나이 %.1f s (%.3f, %.3f, %.1fdeg)",
+                                        seed_src, seed_age_s, seed_x, seed_y, seed_yaw_deg);
+                            continue;  // 이 짝도 버린다
+                        }
+                        break;
                     }
-                    if (paused_ok)
-                    {
-                        RCLCPP_INFO(get_logger(),
-                                    "[REST-PAUSE] 멈춤 시드=%s 나이 %.1f s (%.3f, %.3f, %.1fdeg)",
-                                    seed_src, seed_age_s, seed_x, seed_y, seed_yaw_deg);
-                        continue;  // 이 짝도 버린다
-                    }
+                    case rest_pause::RestFrameAction::kNormal:
+                    default:
+                        break;
                 }
 
                 // [SW1-1883 후속] 스탬프 간극 재시작 요청 소비 — 이미지 불연속과 같은 트래커 리셋
@@ -622,12 +664,16 @@ private:
 
                 if (time_color - last_image_time > 1.0 || time_color < last_image_time)
                 {
-                    RCLCPP_WARN(get_logger(), "image discontinue! reset the feature tracker!");
+                    if (rest_waking)
+                        RCLCPP_INFO(get_logger(), "[REST-PAUSE] 깸 재시작 (영상 끊김 길)");
+                    else
+                        RCLCPP_WARN(get_logger(), "image discontinue! reset the feature tracker!");
                     first_image_flag = true;
                     last_image_time  = 0;
                     pub_count        = 1;
 
-                    RCLCPP_WARN(get_logger(), "restart the estimator!");
+                    if (!rest_waking)
+                        RCLCPP_WARN(get_logger(), "restart the estimator!");
                     m_feature.lock();
                     while (!feature_buf.empty()) feature_buf.pop();
                     m_feature.unlock();

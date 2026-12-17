@@ -330,13 +330,15 @@ extern int    WARMUP_GATE_MOVING_SAMPLES;  // 조기 폴백: 주행 연속 실�
 extern int    WARMUP_GATE_BUDGET_SAMPLES;  // 예산 폴백: 총 관측 상한 (무한 대기 금지)
 
 // ===== [SW1-2304] 충전 중 쉬기(rest pause) — 기본 꺼짐(0)이면 지금 동작 그대로 =====
-//   설계: bag/analysis/vins_rest_pause_20261217/DESIGN_v0.3.md §2·§6
+//   설계: bag/analysis/vins_rest_pause_20261217/DESIGN_v0.4.md §2·§6
 extern int         REST_PAUSE_ENABLE;            // 0=끔(기본), 1=rest 신호로 계산 멈춤
 extern std::string REST_PAUSE_TOPIC;             // std_msgs/String "rest"/"awake" 토픽
 extern double      REST_PAUSE_STALE_S;           // 신호 나이가 이보다 크면 끊김
 extern double      REST_PAUSE_ENTER_HOLD_S;      // rest 연속 유지 시간
 extern double      REST_PAUSE_SEED_MAX_AGE_S;    // 정화 pose 시드 나이 상한
 extern double      REST_PAUSE_BUFFER_KEEP_S;     // 쉬는 동안 버퍼에 남길 최근 시간
+extern std::string REST_PAUSE_LIFT_TOPIC;        // 들림 상태 토픽(std_msgs/String JSON 1 Hz)
+extern double      REST_PAUSE_LIFT_STALE_S;      // 들림 신호 나이 상한 [s]
 extern int         REST_PAUSE_INIT_IMU_STILL;    // 쉬기 깸 세션 문지기에 IMU 정지 조건 추가
 extern double      REST_PAUSE_INIT_WAIT_MAX_S;   // 엄격 모드 최대 유지 시간
 extern double      REST_PAUSE_IMU_STILL_WINDOW_S;

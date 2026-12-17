@@ -389,8 +389,21 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
     //   스위치가 꺼져 있으면 원자 exchange 조차 하지 않아 기존 동작과 같다.
     if (REST_PAUSE_ENABLE && rest_strict_request_.exchange(false))
         warmup_gate_.setStrict(true, rest_strict_now_.load(), REST_PAUSE_INIT_WAIT_MAX_S);
+    // [SW1-2304] 들려 있으면 엄격 대기 시계를 미룬다 — 손에 든 채 초기화되지 않게(설계 §2.5).
+    //   정보가 없거나 끊기면 지금처럼 깬 뒤 wait_max 로 풀린다.
+    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL && warmup_gate_.strictActive())
+    {
+        const rest_pause::LiftInfo info = static_cast<rest_pause::LiftInfo>(lift_info_.load());
+        const int64_t              recv_ns  = lift_recv_ns_.load();
+        const bool                 has_recv = recv_ns > 0;
+        const double               age_s =
+            has_recv ? steadyNowS() - static_cast<double>(recv_ns) * 1e-9 : 1.0e9;
+        if (rest_pause::LiftHoldsStrict(info, has_recv, age_s, REST_PAUSE_LIFT_STALE_S))
+            warmup_gate_.restartStrictClock(cur_imu_t_);
+    }
     bool imu_still = true;
-    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL)
+    // [SW1-2304] 정지 창은 해가 아직 안 선 동안에만 채운다 — 해가 서 있는 동안 표본마다 계산하지 않게.
+    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL && solver_flag != NON_LINEAR)
     {
         imu_still_window_.add(cur_imu_t_, linear_acceleration.x(), linear_acceleration.y(),
                               linear_acceleration.z(), angular_velocity.x(),
@@ -2601,12 +2614,17 @@ std::size_t Estimator::imuBufferSize()
 }
 
 // [SW1-2304] 쉬기에서 깼을 때 트래커 스레드가 요청만 세운다. 실제 setStrict 는 processIMU(백엔드 스레드)가 소비.
-void Estimator::armRestWakeStrictInit(double now)
+//   깸 자료·벽 시각과 다시 섬 로그 깃발은 늘 세우고, 엄격 모드 요청만 strict 일 때 세운다.
+void Estimator::armRestWake(double t_data, bool strict)
 {
-    rest_strict_now_.store(now);
-    rest_strict_request_.store(true);
-    rest_wake_t_.store(now);
+    rest_wake_t_.store(t_data);
+    rest_wake_steady_s_.store(steadyNowS());
     rest_wake_pending_.store(true);
+    if (strict)
+    {
+        rest_strict_now_.store(t_data);
+        rest_strict_request_.store(true);
+    }
 }
 
 void Estimator::setSeedReasonTag(const char *tag)
@@ -2850,8 +2868,9 @@ void Estimator::logInitEndDiag(const char *path)
     // [SW1-2304] 쉬기에서 깬 세션이면 깸→해 시간을 한 줄 남긴다(설계 §2.4)
     if (REST_PAUSE_ENABLE && rest_wake_pending_.exchange(false))
     {
-        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 다시 섬 깸→해 %.2f s 경로=%s",
-                    t1 - rest_wake_t_.load(), path);
+        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"),
+                    "[REST-PAUSE] 다시 섬 깸→해 %.2f s(자료) 벽 %.2f s 경로=%s",
+                    t1 - rest_wake_t_.load(), steadyNowS() - rest_wake_steady_s_.load(), path);
     }
     // 세션끝 줄의 기준점 — 정화pose(clean_yaw_·clean_bridge_)와 같은 식·같은 누적기로 잰다
     init_diag_end_valid_ = true;

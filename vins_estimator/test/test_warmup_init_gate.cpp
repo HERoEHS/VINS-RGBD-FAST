@@ -9,6 +9,8 @@
 //   ⑦ 비활성(still_samples<=0) = 항상 READY(기존 동작, 안전 기본)
 #include <gtest/gtest.h>
 
+#include <random>
+
 #include "../src/utility/warmup_init_gate.h"
 
 using warmup_init_gate::Gate;
@@ -239,6 +241,69 @@ TEST(WarmupInitGate, StrictWaitMaxReleasesOriginalRules)
     g.onSample(true, true, false, 10.5);
     EXPECT_FALSE(g.strictActive());
     EXPECT_EQ(g.verdict(), Verdict::FALLBACK);
+}
+
+// ⑫ 들린 동안 엄격 시계를 계속 다시 시작 — wait_max 를 넘어도 엄격 유지, 마지막 다시 시작 뒤 풀림
+TEST(WarmupInitGate, StrictClockRestartExtendsWhileLifted)
+{
+    Gate g;
+    g.setParams(testParams());  // still 10, imu 20, moving 15, budget 200
+    g.setStrict(true, 0.0, 10.0);
+
+    // 정지 바퀴·다리지만 IMU 흔들림 — 매 표본 시계를 다시 시작해 10 s 를 넘겨도 표본을 안 셈
+    double t = 0.0;
+    for (int i = 0; i < 120; ++i)  // 0 ~ 11.9 s
+    {
+        t = 0.1 * i;
+        g.restartStrictClock(t);
+        g.onSample(true, true, false, t);
+    }
+    EXPECT_TRUE(g.strictActive());
+    EXPECT_EQ(g.stillStreak(), 0);
+    EXPECT_EQ(g.imuCollected(), 0);
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);
+
+    // 주행(휠 회전) 표본에도 조기 FALLBACK 은 보류된다 (moving 15 넘김, 예산 200 전)
+    for (int i = 0; i < 60; ++i)
+    {
+        t = 12.0 + 0.1 * i;  // 12.0 ~ 17.9 s
+        g.restartStrictClock(t);
+        g.onSample(false, true, false, t);
+    }
+    EXPECT_TRUE(g.strictActive());
+    EXPECT_FALSE(g.fellBack());
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);
+    EXPECT_LT(g.totalSamples(), 200);
+
+    // 마지막 다시 시작(17.9) 뒤 wait_max(10 s) 가 지나면 엄격 해제 → 원래 규칙(조기 폴백)
+    g.onSample(false, true, false, t + 10.01);
+    EXPECT_FALSE(g.strictActive());
+    EXPECT_EQ(g.verdict(), Verdict::FALLBACK);
+}
+
+// ⑬ 스위치 끔 동등성 — 엄격 모드를 안 켜면 옛 2인자와 새 4인자(imu_still·t 무작위)가 매 단계 같다
+TEST(WarmupInitGate, StrictOffMatchesLegacyTwoArgRandomized)
+{
+    Gate legacy, current;
+    legacy.setParams(testParams());
+    current.setParams(testParams());
+    std::mt19937                       rng(20261218u);
+    std::uniform_int_distribution<int> bit(0, 1);
+    double                             t = 0.0;
+    for (int i = 0; i < 10000; ++i)
+    {
+        const bool wheel     = bit(rng) != 0;
+        const bool leg       = bit(rng) != 0;
+        const bool imu_still = bit(rng) != 0;
+        t += 0.01;
+        legacy.onSample(wheel, leg);
+        current.onSample(wheel, leg, imu_still, t);
+        ASSERT_EQ(current.verdict(), legacy.verdict()) << "i=" << i;
+        ASSERT_EQ(current.stillStreak(), legacy.stillStreak()) << "i=" << i;
+        ASSERT_EQ(current.imuCollected(), legacy.imuCollected()) << "i=" << i;
+        ASSERT_EQ(current.totalSamples(), legacy.totalSamples()) << "i=" << i;
+    }
+    EXPECT_GT(legacy.totalSamples(), 0);
 }
 
 int main(int argc, char **argv)

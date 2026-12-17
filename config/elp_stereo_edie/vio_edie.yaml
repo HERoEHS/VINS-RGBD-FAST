@@ -513,7 +513,7 @@ warmup_gate_budget_samples: 3000
 
 # ================================================================
 # [SW1-2304] 충전 중 쉬기(rest pause) — 쉬는 동안 VINS 계산(영상·최적화)만 멈춘다
-#   설계: ~/ros2_ws/bag/analysis/vins_rest_pause_20261217/DESIGN_v0.3.md §2·§6
+#   설계: ~/ros2_ws/bag/analysis/vins_rest_pause_20261217/DESIGN_v0.4.md §2·§6
 #   기본 0 = 지금 동작 그대로. 스위치를 켜야 아래 값이 쓰인다.
 #   rest_pause_enable: 0 끔(기본), 1 켬 — rest 신호가 2 s 연속이면 계산을 멈추고 깨면 기존 영상 끊김 재시작 길을 탄다.
 #   rest_pause_topic: mind 가 내는 std_msgs/String "rest"/"awake" 토픽.
@@ -521,6 +521,8 @@ warmup_gate_budget_samples: 3000
 #   rest_pause_enter_hold_s: rest 가 이만큼 연속이어야 멈춘다 [s].
 #   rest_pause_seed_max_age_s: 멈출 때 물려줄 정화 pose 시드의 최대 나이 [s] (앵커가 유효하면 나이 무관).
 #   rest_pause_buffer_keep_s: 쉬는 동안 IMU·바퀴 버퍼에 남길 최근 시간 [s] (깸 지연+여유).
+#   rest_pause_lift_topic: 들림 상태 토픽(std_msgs/String JSON 1 Hz — "state"=<GROUNDED|LIFTED|SETTLING>).
+#   rest_pause_lift_stale_s: 들림 신호가 이보다 오래되면 끊김으로 보고 엄격 시계를 더 미루지 않는다 [s].
 #   rest_pause_init_imu_still: 1 이면 쉬기에서 깬 세션의 초기화 문지기에 IMU 정지 조건을 더한다.
 #   rest_pause_init_wait_max_s: 그 엄격 모드를 유지할 최대 시간 [s] — 넘으면 원래 규칙(무한 대기 방지).
 #   rest_pause_imu_still_*: 정지 창 판정 문턱 — scripts/eval/bias_separation.py 의 GYR_MAX 0.05·ACC_STD 0.15 와 같은 값.
@@ -531,6 +533,8 @@ rest_pause_stale_s: 2.0
 rest_pause_enter_hold_s: 2.0
 rest_pause_seed_max_age_s: 60.0
 rest_pause_buffer_keep_s: 10.0
+rest_pause_lift_topic: "/edie/localization/lift"
+rest_pause_lift_stale_s: 3.0
 rest_pause_init_imu_still: 1
 rest_pause_init_wait_max_s: 10.0
 rest_pause_imu_still_window_s: 0.5
