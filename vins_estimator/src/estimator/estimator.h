@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -27,6 +28,7 @@
 #include "../utility/leg_event_detector.h"
 #include "../utility/bgz_lock.h"
 #include "../utility/warmup_init_gate.h"
+#include "../utility/rest_pause.h"  // [SW1-2304] 충전 중 쉬기(rest pause) — ImuStillWindow
 #include "../utility/init_motion_diag.h"  // [SW1-2155 후속] [INIT-DIAG] 진단 줄
 #include "../utility/frame_time_wheel.h"  // [SW1-2155 고칠 방법 3] 프레임 시각 바퀴 값
 #include "../utility/depth_adopt_probe.h"
@@ -130,6 +132,17 @@ public:
     void captureRebootSeed(double stamp);
     // 재init 완료 시 다리(휠/gyro 델타)를 얹어 T_seed 확정
     void finalizeRebootSeed();
+    // [SW1-2304] 충전 중 쉬기 — 최소 접근자·버퍼 자르기·문지기 엄격 모드
+    bool   seedPending() const { return seed_pending_; }
+    double cleanPoseT() const { return clean_pose_t_; }
+    // captureRebootSeed 의 앵커 분기 조건과 같은 조건(오염 실증 + 앵커 이력 + 오염 시작 전 래치)
+    bool   anchorSeedValid() const;
+    void   trimInputBuffersBefore(double cutoff_t);
+    std::size_t imuBufferSize();
+    // 트래커 스레드가 원자 깃발로 요청만 세운다 — 실제 warmup_gate_.setStrict() 는 processIMU 가 소비
+    void   armRestWakeStrictInit(double now);
+    // [REBOOT-SEED] 로그 줄 끝에 " 까닭=<tag>" 를 붙인다. nullptr/"" 이면 붙이지 않는다.
+    void   setSeedReasonTag(const char* tag);
     // [SW1-2155 후속] [INIT-DIAG] 진단 줄 — 동작 무변경(기록만). 첫 자세·init 끝마다 한 줄, 표본은 INITIAL 동안만.
     void logFirstPoseDiag(
         double t, const std::vector<pair<double, pair<Eigen::Vector3d, Eigen::Vector3d>>> &imu_vector);
@@ -300,6 +313,13 @@ public:
     // [SW1-1866] init/출발 워밍업 게이트 — 정지·다리 안정 실증+표본 축적 전 init 보류
     //   (판정 로직은 warmup_init_gate.h, 배선은 processIMU 표본 공급 + processImage 관문)
     warmup_init_gate::Gate warmup_gate_;
+    // [SW1-2304] 쉬기에서 깬 세션의 문지기 엄격 모드 — imu_still 창·원자 요청·까닭 태그
+    rest_pause::ImuStillWindow imu_still_window_;
+    std::atomic<bool>   rest_strict_request_{false};
+    std::atomic<double> rest_strict_now_{0.0};
+    std::atomic<bool>   rest_wake_pending_{false};
+    std::atomic<double> rest_wake_t_{0.0};
+    std::string         seed_reason_tag_;
     std::atomic<bool> leg_gate_active_now_{false};  // 다리 이벤트 진행 중(게이트 표본 입력, inputLegState 갱신)
     bool warmup_fallback_logged_{false};   // 저신뢰(폴백) init 경고 1회
     bool warmup_realign_logged_{false};    // 폴백 후 재정렬 기회 신호 1회(v1=로그만)

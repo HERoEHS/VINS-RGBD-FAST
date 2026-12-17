@@ -108,6 +108,19 @@ int    WHEEL_ROT_MARGINALIZE;
 // ===== 정지 yaw 래칫 가드 (SW1-1866 08-04) =====
 double STILL_CUM_YAW_MAX_DEG;
 
+// ===== [SW1-2304] 충전 중 쉬기(rest pause) — 기본 꺼짐 =====
+int         REST_PAUSE_ENABLE            = 0;
+std::string REST_PAUSE_TOPIC             = "/edie/system/rest_mode";
+double      REST_PAUSE_STALE_S           = 2.0;
+double      REST_PAUSE_ENTER_HOLD_S      = 2.0;
+double      REST_PAUSE_SEED_MAX_AGE_S    = 60.0;
+double      REST_PAUSE_BUFFER_KEEP_S     = 10.0;
+int         REST_PAUSE_INIT_IMU_STILL    = 1;
+double      REST_PAUSE_INIT_WAIT_MAX_S   = 10.0;
+double      REST_PAUSE_IMU_STILL_WINDOW_S    = 0.5;
+double      REST_PAUSE_IMU_STILL_ACC_STD_MAX = 0.15;
+double      REST_PAUSE_IMU_STILL_GYR_MAX     = 0.05;
+
 // ===== 재초기화 pose 시드 계승 (SW1-1866 reboot-pose-seed) =====
 int    USE_REBOOT_POSE_SEED;
 int    REBOOT_SEED_BRIDGE_ALIGN = 1;  // [SW1-1936] 키 부재 시 폴백 — 수정 동작이 기본
@@ -1009,6 +1022,40 @@ void readParameters(rclcpp::Node* node)
                     "WARMUP_GATE: 정지 실증 %d + IMU 표본 %d, 폴백(주행 %d / 예산 %d)",
                     WARMUP_GATE_STILL_SAMPLES, WARMUP_GATE_IMU_SAMPLES,
                     WARMUP_GATE_MOVING_SAMPLES, WARMUP_GATE_BUDGET_SAMPLES);
+
+    // ===== [SW1-2304] 충전 중 쉬기(rest pause) — 조건문 밖, 키 없으면 기본값(기본 꺼짐) =====
+    REST_PAUSE_ENABLE = fsSettings["rest_pause_enable"].empty()
+                            ? 0 : (int)fsSettings["rest_pause_enable"];
+    REST_PAUSE_TOPIC = "/edie/system/rest_mode";
+    if (!fsSettings["rest_pause_topic"].empty())
+        fsSettings["rest_pause_topic"] >> REST_PAUSE_TOPIC;
+    REST_PAUSE_STALE_S = fsSettings["rest_pause_stale_s"].empty()
+                             ? 2.0 : (double)fsSettings["rest_pause_stale_s"];
+    REST_PAUSE_ENTER_HOLD_S = fsSettings["rest_pause_enter_hold_s"].empty()
+                                  ? 2.0 : (double)fsSettings["rest_pause_enter_hold_s"];
+    REST_PAUSE_SEED_MAX_AGE_S = fsSettings["rest_pause_seed_max_age_s"].empty()
+                                    ? 60.0 : (double)fsSettings["rest_pause_seed_max_age_s"];
+    REST_PAUSE_BUFFER_KEEP_S = fsSettings["rest_pause_buffer_keep_s"].empty()
+                                   ? 10.0 : (double)fsSettings["rest_pause_buffer_keep_s"];
+    REST_PAUSE_INIT_IMU_STILL = fsSettings["rest_pause_init_imu_still"].empty()
+                                    ? 1 : (int)fsSettings["rest_pause_init_imu_still"];
+    REST_PAUSE_INIT_WAIT_MAX_S = fsSettings["rest_pause_init_wait_max_s"].empty()
+                                     ? 10.0 : (double)fsSettings["rest_pause_init_wait_max_s"];
+    REST_PAUSE_IMU_STILL_WINDOW_S = fsSettings["rest_pause_imu_still_window_s"].empty()
+                                        ? 0.5 : (double)fsSettings["rest_pause_imu_still_window_s"];
+    REST_PAUSE_IMU_STILL_ACC_STD_MAX =
+        fsSettings["rest_pause_imu_still_acc_std_max"].empty()
+            ? 0.15 : (double)fsSettings["rest_pause_imu_still_acc_std_max"];
+    REST_PAUSE_IMU_STILL_GYR_MAX = fsSettings["rest_pause_imu_still_gyr_max"].empty()
+                                       ? 0.05 : (double)fsSettings["rest_pause_imu_still_gyr_max"];
+    RCLCPP_INFO(node->get_logger(),
+                "REST_PAUSE: %s topic=%s stale=%.2fs hold=%.2fs seed_max_age=%.1fs keep=%.1fs "
+                "init_imu_still=%d wait_max=%.1fs imu_window=%.2fs acc_std=%.3f gyr_max=%.3f",
+                REST_PAUSE_ENABLE ? "켬" : "끔(기본)", REST_PAUSE_TOPIC.c_str(), REST_PAUSE_STALE_S,
+                REST_PAUSE_ENTER_HOLD_S, REST_PAUSE_SEED_MAX_AGE_S, REST_PAUSE_BUFFER_KEEP_S,
+                REST_PAUSE_INIT_IMU_STILL, REST_PAUSE_INIT_WAIT_MAX_S,
+                REST_PAUSE_IMU_STILL_WINDOW_S, REST_PAUSE_IMU_STILL_ACC_STD_MAX,
+                REST_PAUSE_IMU_STILL_GYR_MAX);
 
     fsSettings.release();
 }

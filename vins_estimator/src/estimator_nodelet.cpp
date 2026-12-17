@@ -1,7 +1,10 @@
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include "utility/imu_gap.h"
 #include "utility/frontend_rate_limiter.h"
 #include "utility/lag_cap.h"  // [SW1-2155 E-4] 밀림 상한
+#include "utility/rest_pause.h"  // [SW1-2304] 충전 중 쉬기(rest pause) 판단
 #include <limits>
 #include <vector>
 #include <condition_variable>
@@ -27,6 +30,7 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <std_msgs/msg/string.hpp>  // [SW1-2304] rest_mode 신호
 #include <geometry_msgs/msg/point32.hpp>
 #include <nav_msgs/msg/odometry.hpp>  // 휠 오도메트리 구독 (SW1-1829)
 #include <sensor_msgs/msg/joint_state.hpp>  // 다리 실측 각도 구독 (이벤트 게이팅, SW1-1837)
@@ -112,6 +116,25 @@ public:
             "/pose_graph/match_points", 10,
             std::bind(&EstimatorNode::relocalization_callback, this, std::placeholders::_1));
 
+        // [SW1-2304] 충전 중 쉬기 — 기본 꺼짐(rest_pause_enable: 0)이면 구독·타이머조차 만들지 않는다.
+        if (REST_PAUSE_ENABLE)
+        {
+            rest_decider_.setParams(rest_pause::RestPauseDecider::Params{REST_PAUSE_STALE_S,
+                                                                        REST_PAUSE_ENTER_HOLD_S});
+            sub_rest_mode = create_subscription<std_msgs::msg::String>(
+                REST_PAUSE_TOPIC, rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile(),
+                [this](std_msgs::msg::String::ConstSharedPtr msg)
+                {
+                    if (!msg) return;
+                    // 콜백은 원자만 바꾼다 — 잠금을 잡으면 단일 실행기에서 IMU 콜백까지 막혀 교착(설계 §2.1)
+                    rest_msg_is_rest_.store(msg->data == "rest");
+                    rest_msg_recv_ns_.store(steadyNowNs());
+                });
+            rest_pause_timer_ = create_wall_timer(std::chrono::milliseconds(200),
+                                                  std::bind(&EstimatorNode::rest_pause_tick, this));
+            RCLCPP_INFO(get_logger(), "[REST-PAUSE] 켬 — 구독 토픽=%s", REST_PAUSE_TOPIC.c_str());
+        }
+
         dura = std::chrono::milliseconds(2);
 
         trackThread   = std::thread(&EstimatorNode::process_tracker, this);
@@ -145,6 +168,18 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud>::SharedPtr     sub_relo_points;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr          sub_image;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr          sub_depth;
+    // [SW1-2304] 충전 중 쉬기 — 신호 구독·0.2 s 판단 타이머·원자 깃발
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr sub_rest_mode;
+    rclcpp::TimerBase::SharedPtr                           rest_pause_timer_;
+    rest_pause::RestPauseDecider                           rest_decider_;
+    std::atomic<bool>    want_pause_{false};
+    std::atomic<bool>    paused_{false};
+    std::atomic<bool>    rest_msg_is_rest_{false};
+    std::atomic<int64_t> rest_msg_recv_ns_{0};
+    std::atomic<bool>    rest_wake_awake_{false};
+    std::atomic<double>  rest_pause_start_steady_s_{0.0};
+    double               next_rest_log_s_{0.0};      // 타이머 스레드 전용
+    double               rest_reject_last_log_s_{0.0};  // 트래커 스레드 전용(60 s 스로틀)
 
     queue<sensor_msgs::msg::Image::ConstSharedPtr> img_buf;
     queue<sensor_msgs::msg::Image::ConstSharedPtr> depth_buf;
@@ -212,6 +247,44 @@ private:
         return true;
     }
 
+    static int64_t steadyNowNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    static double steadyNowS()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // [SW1-2304] 0.2 s 타이머 — 잠금 없이 원자 변수만 읽어 want_pause_ 갱신(설계 §2.1).
+    void rest_pause_tick()
+    {
+        const int64_t recv_ns = rest_msg_recv_ns_.load();
+        const bool    has     = recv_ns > 0;
+        const double  now_s   = steadyNowS();
+        const bool    want    = rest_decider_.update(now_s, rest_msg_is_rest_.load(), has,
+                                                     has ? recv_ns * 1e-9 : 0.0);
+        want_pause_.store(want);
+        rest_wake_awake_.store(!want && rest_decider_.lastExitWasAwake());
+        if (paused_.load())
+        {
+            if (next_rest_log_s_ <= 0.0)
+                next_rest_log_s_ = now_s + 60.0;
+            else if (now_s >= next_rest_log_s_)
+            {
+                next_rest_log_s_ = now_s + 60.0;
+                const double slept = now_s - rest_pause_start_steady_s_.load();
+                const size_t n     = estimator.imuBufferSize();
+                RCLCPP_INFO(get_logger(), "[REST-PAUSE] 쉬는 중 %.1f s imu_buf %zu 표본", slept, n);
+            }
+        }
+        else
+            next_rest_log_s_ = 0.0;
+    }
+
     // [SW1-1959 진단] 설계 §6 로봇 측정용(합격선 max < 0.8 s): bag 으로는 못 재는 트래커 큐 지연까지 포함한
     //   "영상 도착 간격"의 60 s 최대값을 INFO 로 남긴다. 프레임이 와야 찍히므로 끊긴 동안은 조용하고,
     //   복귀 뒤 첫 갱신 때 그 공백까지 포함해 나온다.
@@ -255,6 +328,10 @@ private:
                             imu_msg->angular_velocity.y,
                             imu_msg->angular_velocity.z);
         estimator.inputIMU(last_imu_t, acc, gyr);
+        // [SW1-2304] 쉬는 동안 백엔드가 안 꺼내므로 최근 keep_s 보다 오래된 표본을 버린다.
+        //   last_imu_t 는 평소대로 갱신 → 깰 때 IMU 간극 재시작 요청이 생기지 않는다.
+        if (paused_.load())
+            estimator.trimInputBuffersBefore(t - REST_PAUSE_BUFFER_KEEP_S);
     }
 
     // 휠 오도메트리 콜백 — twist(속도)를 휠 preintegration 입력으로 전달 (SW1-1829)
@@ -296,6 +373,9 @@ private:
         frame_time_wheel::pushAfterGate(estimator.frame_wheel_, rebased, gap_restart, t, p.x, p.y, yaw,
                                         std::max(vel.norm(), gyr.norm()), vel.norm());
         estimator.inputWheel(t, vel, gyr);
+        // [SW1-2304] 쉬는 동안 바퀴 버퍼도 같은 식으로 자른다(바퀴 시각 기준).
+        if (paused_.load())
+            estimator.trimInputBuffersBefore(t - REST_PAUSE_BUFFER_KEEP_S);
         // [reboot-pose-seed] 휠 odom pose 최신값 — 재초기화 다리(bridge) 병진 소스.
         //   휠 odom은 VINS reboot와 무관한 외부 적분이라 캡처~재init 사이 연속.
         estimator.latest_wheel_x_.store(p.x);
@@ -417,6 +497,106 @@ private:
                 {
                     RCLCPP_DEBUG(get_logger(), "time_color = %f, time_depth = %f", time_color, time_depth);
                     continue;
+                }
+
+                // [SW1-2304] 충전 중 쉬기 — 짝을 꺼낸 직후, tracker_reset_request_·first_image_flag·끊김 검사보다 앞.
+                //   쉬는 동안 버리는 프레임은 last_image_time·last_image_arrival_·rate_limiter_ 를 바꾸지 않는다(§2.3 불변식).
+                const bool rest_want = want_pause_.load();
+                if (paused_.load())
+                {
+                    if (rest_want)
+                        continue;  // 쉬는 중 — 이 짝은 그냥 버린다
+
+                    // 깨기 — 이 짝은 버리지 않고 아래로 흘려보내 끊김 검사가 기존 재시작 길을 타게 한다(§2.4).
+                    paused_.store(false);
+                    // 멈춘 지 1 s 안에 깨도(영상 간격 < 1 s) 끊김 검사 재시작 길을 반드시 타게 한다 — 트래커 리셋·바퀴
+                    //   rebase·last_imu_t 정리를 빠뜨리지 않으려고(멈출 때 clearState 는 이미 됨, 시드 재캡처는 INITIAL 이라 없음).
+                    last_image_time = 0;
+                    if (REST_PAUSE_INIT_IMU_STILL)
+                        estimator.armRestWakeStrictInit(time_color);
+                    RCLCPP_INFO(get_logger(), "[REST-PAUSE] 재개 쉰 %.1f s 까닭=%s",
+                                steadyNowS() - rest_pause_start_steady_s_.load(),
+                                rest_wake_awake_.load() ? "awake" : "stale");
+                }
+                else if (rest_want)
+                {
+                    // 멈추기 — m_backend → m_feature → m_buf 순서(하나씩 잡고 푼다), 백엔드와 같은 순서.
+                    bool        paused_ok  = false;
+                    bool        rejected   = false;
+                    const char *reject_why = "";
+                    const char *seed_src   = "";
+                    double      seed_age_s = 0.0;
+                    double      seed_x = 0.0, seed_y = 0.0, seed_yaw_deg = 0.0;
+
+                    m_backend.lock();
+                    {
+                        const double now_t       = time_color;
+                        const bool   nonlinear   = estimator.solver_flag == Estimator::NON_LINEAR;
+                        const bool   has_clean   = estimator.cleanPoseT() >= 0.0;
+                        const double clean_age_s = has_clean ? now_t - estimator.cleanPoseT() : 0.0;
+                        const bool   anchor_ok   = estimator.anchorSeedValid();
+                        const bool   seed_mater  = has_clean || anchor_ok;
+                        const rest_pause::EntryDecision entry = rest_pause::decideRestPauseEntry(
+                            nonlinear, seed_mater, has_clean, clean_age_s, anchor_ok,
+                            REST_PAUSE_SEED_MAX_AGE_S);
+                        if (!entry.allowed)
+                        {
+                            rejected   = true;
+                            reject_why = entry.reason;
+                            estimator.setSeedReasonTag(nullptr);
+                        }
+                        else
+                        {
+                            // 시드 캡처 — 기존 이미지 불연속 경로(:458)와 같은 호출, 성공은 seedPending() 으로 본다
+                            estimator.setSeedReasonTag("rest");
+                            estimator.captureRebootSeed(estimator.Headers[estimator.frame_count]);
+                            if (!estimator.seedPending())
+                            {
+                                rejected   = true;
+                                reject_why = "no_seed";
+                                estimator.setSeedReasonTag(nullptr);
+                            }
+                            else
+                            {
+                                seed_src     = anchor_ok ? "앵커" : "정화pose";
+                                seed_age_s   = anchor_ok ? (now_t - estimator.anchor_latch_t_) : clean_age_s;
+                                seed_x       = estimator.seed_cap_P_.x();
+                                seed_y       = estimator.seed_cap_P_.y();
+                                seed_yaw_deg = estimator.seed_cap_yaw_ * 180.0 / M_PI;
+                                estimator.clearState();
+                                estimator.setParameter();
+                                m_feature.lock();
+                                while (!feature_buf.empty()) feature_buf.pop();
+                                m_feature.unlock();
+                                m_buf.lock();
+                                while (!img_buf.empty()) img_buf.pop();
+                                while (!depth_buf.empty()) depth_buf.pop();
+                                m_buf.unlock();
+                                paused_.store(true);
+                                rest_pause_start_steady_s_.store(steadyNowS());
+                                paused_ok = true;
+                            }
+                        }
+                    }
+                    m_backend.unlock();
+
+                    if (rejected)
+                    {
+                        const double ns = steadyNowS();
+                        if (rest_reject_last_log_s_ <= 0.0 ||
+                            ns - rest_reject_last_log_s_ >= 60.0)
+                        {
+                            rest_reject_last_log_s_ = ns;
+                            RCLCPP_WARN(get_logger(), "[REST-PAUSE] 거부 까닭=%s", reject_why);
+                        }
+                    }
+                    if (paused_ok)
+                    {
+                        RCLCPP_INFO(get_logger(),
+                                    "[REST-PAUSE] 멈춤 시드=%s 나이 %.1f s (%.3f, %.3f, %.1fdeg)",
+                                    seed_src, seed_age_s, seed_x, seed_y, seed_yaw_deg);
+                        continue;  // 이 짝도 버린다
+                    }
                 }
 
                 // [SW1-1883 후속] 스탬프 간극 재시작 요청 소비 — 이미지 불연속과 같은 트래커 리셋
@@ -640,6 +820,12 @@ private:
             TicToc t_backend;
             m_backend.lock();
             if (consumeResetRequest())  // [SW1-1883 후속] 스탬프 간극 재시작 — 이 프레임은 버림
+            {
+                m_backend.unlock();
+                continue;
+            }
+            // [SW1-2304] 쉬는 중이면 꺼낸 프레임을 버린다 — 잠금을 잡은 뒤에 봐야 경계 프레임이 안 끼어든다(§2.2)
+            if (paused_.load())
             {
                 m_backend.unlock();
                 continue;

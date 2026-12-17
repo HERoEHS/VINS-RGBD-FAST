@@ -85,6 +85,15 @@ void Estimator::setParameter()
         warmup_gate_.setParams(wp);
     }
 
+    // [SW1-2304] 쉬기 깸 세션 문지기 — IMU 정지 창 문턱 배선
+    {
+        rest_pause::ImuStillWindow::Params ip;
+        ip.window_s    = REST_PAUSE_IMU_STILL_WINDOW_S;
+        ip.acc_std_max = REST_PAUSE_IMU_STILL_ACC_STD_MAX;
+        ip.gyr_max     = REST_PAUSE_IMU_STILL_GYR_MAX;
+        imu_still_window_.setParams(ip);
+    }
+
     featureTracker.readIntrinsicParameter(CAM_NAMES);
     if (FISHEYE)
     {
@@ -272,6 +281,7 @@ void Estimator::clearState()
     //   ⓐ 처방의 핵심 경로: reboot 직후 다리 애니메이션 중이면 leg_stable=false로
     //   init이 보류된다(GUARD_RESET_PATH_CHECKLIST Q3: 병리 중 리셋의 게이트 우회 차단).
     warmup_gate_.reset();
+    imu_still_window_.reset();
     warmup_fallback_logged_ = false;
     // [SW1-2155 후속] [INIT-DIAG] 새 세션 — 누적·첫자세 시각만 비우고 세션 번호는 이어 센다
     init_motion_diag_.reset();
@@ -375,12 +385,26 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
                              seed_bias_z_);
     }
 
+    // [SW1-2304] 쉬기에서 깬 세션 문지기 엄격 모드 — 트래커가 세운 요청을 여기(백엔드 스레드)서 소비.
+    //   스위치가 꺼져 있으면 원자 exchange 조차 하지 않아 기존 동작과 같다.
+    if (REST_PAUSE_ENABLE && rest_strict_request_.exchange(false))
+        warmup_gate_.setStrict(true, rest_strict_now_.load(), REST_PAUSE_INIT_WAIT_MAX_S);
+    bool imu_still = true;
+    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL)
+    {
+        imu_still_window_.add(cur_imu_t_, linear_acceleration.x(), linear_acceleration.y(),
+                              linear_acceleration.z(), angular_velocity.x(),
+                              angular_velocity.y(), angular_velocity.z());
+        imu_still = imu_still_window_.still();
+    }
+
     // [SW1-1866] 워밍업 게이트 표본 공급 — IMU 표본 1개당 1회(게이트 계약).
     //   입력은 기존 판정 재사용(R4): 휠 정지 atomic + 다리 이벤트 게이트 활성 여부.
     //   READY 도달 후에는 게이트 내부에서 no-op이라 상시 호출해도 비용 없음.
     //   [SW1-2155 고칠 방법 3] 비트 2 면 휠 정지는 이 IMU 표본 시각의 바퀴로 본다(밀린 채 처리해도 같은 순간끼리).
+    //   [SW1-2304] 엄격 모드가 꺼져 있으면 imu_still·cur_imu_t_ 는 게이트가 무시한다.
     warmup_gate_.onSample(wheelSpeedAt(cur_imu_t_, frame_time_wheel::kBitGate) < bgz_lock::kStillWheelMax,
-                          !leg_gate_active_now_.load());
+                          !leg_gate_active_now_.load(), imu_still, cur_imu_t_);
 
     if (USE_BGZ_LOCK && solver_flag == SolverFlag::NON_LINEAR)
     {
@@ -676,6 +700,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                 if (result)
                 {
                     solver_flag = NON_LINEAR;
+                    warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                     logInitEndDiag("depth");  // [SW1-2155 후속] 기록만(동작 무변경)
                     solveOdometry();
@@ -736,6 +761,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                         optimization();
                         updateLatestStates();
                         solver_flag = NON_LINEAR;
+                        warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                         finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                         logInitEndDiag("static");  // [SW1-2155 후속] 기록만(동작 무변경)
                         slideWindow();
@@ -756,6 +782,7 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                     optimization();
                     updateLatestStates();
                     solver_flag = NON_LINEAR;
+                    warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                     logInitEndDiag("noimu");  // [SW1-2155 후속] 기록만(동작 무변경)
                     slideWindow();
@@ -2542,6 +2569,51 @@ void Estimator::initPlane()
                 "[PLANE] init: normal=world-up(fixed), zpw=%.4f (frames=%d)", zpw, cnt);
 }
 
+// [SW1-2304] 충전 중 쉬기 — 앵커 유효 여부(설계 §2.2-2). captureRebootSeed 의 앵커 분기와 같은 조건:
+//   오염 실증이 있고 + 앵커 이력이 유효하고 + 앵커 래치가 오염 시작보다 이른 경우.
+bool Estimator::anchorSeedValid() const
+{
+    const double contam_t =
+        reboot_seed::contaminationOnset(amputate_first_t_, still_drift_first_t_);
+    if (contam_t < 0.0)
+        return false;  // 오염 실증 없음 — captureRebootSeed 는 앵커 분기를 고르지 않는다
+    return anchor_history_valid_ && reboot_seed::anchorSeedEligible(anchor_latch_t_, contam_t);
+}
+
+// [SW1-2304] 쉬는 동안 IMU·바퀴 버퍼의 cutoff 보다 오래된 앞쪽을 뺀다. 두 잠금을 겹쳐 쥐지 않는다.
+void Estimator::trimInputBuffersBefore(double cutoff_t)
+{
+    {
+        std::lock_guard<std::mutex> lk(m_imu);
+        rest_pause::TrimOlderThan(imu_buf, cutoff_t);
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_wheel);
+        rest_pause::TrimOlderThan(wheelVelBuf, cutoff_t);
+        rest_pause::TrimOlderThan(wheelGyrBuf, cutoff_t);
+    }
+}
+
+std::size_t Estimator::imuBufferSize()
+{
+    std::lock_guard<std::mutex> lk(m_imu);
+    return imu_buf.size();
+}
+
+// [SW1-2304] 쉬기에서 깼을 때 트래커 스레드가 요청만 세운다. 실제 setStrict 는 processIMU(백엔드 스레드)가 소비.
+void Estimator::armRestWakeStrictInit(double now)
+{
+    rest_strict_now_.store(now);
+    rest_strict_request_.store(true);
+    rest_wake_t_.store(now);
+    rest_wake_pending_.store(true);
+}
+
+void Estimator::setSeedReasonTag(const char *tag)
+{
+    seed_reason_tag_ = (tag != nullptr) ? tag : "";
+}
+
 // [SW1-1866 reboot-pose-seed] failure 확정 직후·clearState 직전 호출 — 시드 캡처.
 //   계층: ①정지 창 앵커(Q4: 래치 < 첫 절제 시각일 때만 — 오염 후 래치 기각)
 //        ②마지막 정화 solve pose(179807f 수술본 정화 정의)
@@ -2551,6 +2623,9 @@ void Estimator::captureRebootSeed(double stamp)
     // [SW1-2155 후속] [INIT-DIAG] 세션끝 — 어떤 이른 return 보다 앞(실패·GAP-RESET·영상 끊김 길 모두 여기를 지남).
     //   읽기만 한다 — 아래 재료 고르기·시드 값은 그대로.
     logSessionEndDiag(stamp);
+    // [SW1-2304] 쉬기 까닭 꼬리표 — 실기 "VINS 재시작 수" 셈과 섞이지 않게 [REBOOT-SEED] 줄 끝에 붙인다.
+    const std::string reason_suffix =
+        seed_reason_tag_.empty() ? std::string() : (" 까닭=" + seed_reason_tag_);
     Vector3d p_session;
     double   yaw_session_rad;
     const char *src;
@@ -2584,7 +2659,8 @@ void Estimator::captureRebootSeed(double stamp)
     else
     {
         RCLCPP_WARN(rclcpp::get_logger("vins_reboot_seed"),
-                    "[REBOOT-SEED] t=%.3f 시드 재료 없음 — 원점 폴백", stamp);
+                    "[REBOOT-SEED] t=%.3f 시드 재료 없음 — 원점 폴백%s", stamp,
+                    reason_suffix.c_str());
         return;
     }
     // 발행 프레임으로 변환(기존 T_seed 합성) — 연속성의 기준은 '발행됐던' pose
@@ -2611,9 +2687,9 @@ void Estimator::captureRebootSeed(double stamp)
     seed_cap_bridge_t_  = start.t;
     seed_pending_ = true;
     RCLCPP_WARN(rclcpp::get_logger("vins_reboot_seed"),
-                "[REBOOT-SEED] t=%.3f 시드 캡처(%s): (%.3f, %.3f, %.3f) yaw=%.1fdeg",
+                "[REBOOT-SEED] t=%.3f 시드 캡처(%s): (%.3f, %.3f, %.3f) yaw=%.1fdeg%s",
                 stamp, src, seed_cap_P_.x(), seed_cap_P_.y(), seed_cap_P_.z(),
-                seed_cap_yaw_ * 180.0 / M_PI);
+                seed_cap_yaw_ * 180.0 / M_PI, reason_suffix.c_str());
     // [SW1-1866 08-13 계측] 분기 판정에 실제로 쓰인 내부 상태 4값 — 08-12 A/B에서
     //   외부 타임라인이 동일한 런들(r2·r5 vs r13)이 다른 분기로 갈렸는데, 로그 재구성으로는
     //   앵커 자격이 성립해 보여 판별이 막혔다(가드 이벤트 로그는 스로틀·계승 갱신 탓에
@@ -2641,7 +2717,12 @@ void Estimator::finalizeRebootSeed()
     if (USE_OUTPUT_MAP_ANCHOR && !seed_active_ && !seed_pending_)
         snapshotOutputAnchor();
     if (!seed_pending_)
+    {
+        seed_reason_tag_.clear();
         return;
+    }
+    const std::string reason_suffix =
+        seed_reason_tag_.empty() ? std::string() : (" 까닭=" + seed_reason_tag_);
     // [SW1-1936] 캡처 때 고른 누적기와 같은 것으로 차분(방식이 섞이면 차분이 무의미)
     // [SW1-1938] 다리 끝 — origin 방식이면 새 세션 원점 시각. 새 세션은 원점에서 yaw 0 으로 출발해 원점 이후
     //   회전을 스스로 세므로, 다리가 확정 시각까지 가면 [원점, 확정] 을 두 번 센다. 원점 값을 이력에서 못 찾으면
@@ -2653,8 +2734,8 @@ void Estimator::finalizeRebootSeed()
         latest_wheel_x_.load(), latest_wheel_y_.load());
     if (seed_cap_origin_ && be.kind != reboot_seed::BridgeEndKind::Origin)
         RCLCPP_WARN(rclcpp::get_logger("vins_reboot_seed"),
-                    "[REBOOT-SEED] 새 세션 원점(t=%.3f) 다리 끝을 못 잡음 — %s", seed_origin_t_,
-                    reboot_seed::bridgeEndName(be.kind));
+                    "[REBOOT-SEED] 새 세션 원점(t=%.3f) 다리 끝을 못 잡음 — %s%s", seed_origin_t_,
+                    reboot_seed::bridgeEndName(be.kind), reason_suffix.c_str());
     const double gyro_end    = be.gyro_yaw;
     const double wheel_x_end = be.wheel_x, wheel_y_end = be.wheel_y;
     const char  *end_kind    = reboot_seed::bridgeEndName(be.kind);
@@ -2669,11 +2750,12 @@ void Estimator::finalizeRebootSeed()
     seed_apply_cnt_++;
     RCLCPP_WARN(rclcpp::get_logger("vins_reboot_seed"),
                 "[REBOOT-SEED] T_seed 확정(누적 %ld회): (%.3f, %.3f, %.3f) yaw=%.1fdeg "
-                "(다리 %.3fm / %.2fdeg, 다리시작 t=%.3f) 다리끝=%s t=%.3f 비운표본 %d개·%.2fdeg",
+                "(다리 %.3fm / %.2fdeg, 다리시작 t=%.3f) 다리끝=%s t=%.3f 비운표본 %d개·%.2fdeg%s",
                 seed_apply_cnt_, seed_P_.x(), seed_P_.y(), seed_P_.z(),
                 std::atan2(seed_R_(1, 0), seed_R_(0, 0)) * 180.0 / M_PI,
                 d_p.norm(), d_yaw * 180.0 / M_PI, seed_cap_bridge_t_, end_kind, end_t, seed_disc_n_,
-                seed_disc_dyaw_ * 180.0 / M_PI);
+                seed_disc_dyaw_ * 180.0 / M_PI, reason_suffix.c_str());
+    seed_reason_tag_.clear();  // 확정되면 태그를 비운다
 }
 
 // [SW1-2155 후속] [INIT-DIAG] 진단 줄 — 전부 기록만 한다. 추정 상태는 읽기만 하고 바꾸지 않는다.
@@ -2765,6 +2847,12 @@ void Estimator::logInitEndDiag(const char *path)
                     Bgs[frame_count].norm(), Bas[frame_count].norm(), t0, t1 - t0,
                     init_motion_diag_.statsBetween(t0, t1), init_motion_diag_.sessionStats())
                     .c_str());
+    // [SW1-2304] 쉬기에서 깬 세션이면 깸→해 시간을 한 줄 남긴다(설계 §2.4)
+    if (REST_PAUSE_ENABLE && rest_wake_pending_.exchange(false))
+    {
+        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 다시 섬 깸→해 %.2f s 경로=%s",
+                    t1 - rest_wake_t_.load(), path);
+    }
     // 세션끝 줄의 기준점 — 정화pose(clean_yaw_·clean_bridge_)와 같은 식·같은 누적기로 잰다
     init_diag_end_valid_ = true;
     init_diag_end_yaw_   = Utility::R2ypr(Rs[frame_count]).x() * M_PI / 180.0;

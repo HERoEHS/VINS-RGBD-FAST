@@ -168,6 +168,79 @@ TEST(WarmupInitGate, DisabledAlwaysReady)
     EXPECT_FALSE(g.fellBack());
 }
 
+// ── [SW1-2304] 엄격 모드(쉬기에서 깬 세션) ───────────────────────────────────
+// ⑧ 엄격 모드 꺼짐이면 imu_still=false 여도 예전 규칙 그대로(정지 표본 셈)
+TEST(WarmupInitGate, StrictOffIgnoresImuStill)
+{
+    Gate g;
+    g.setParams(testParams());
+    for (int i = 0; i < 30; ++i)
+        g.onSample(true, true, false, 0.01 * i);
+    EXPECT_EQ(g.verdict(), Verdict::READY);
+}
+
+// ⑨ 엄격 모드에서 imu_still=false 면 정지 표본을 안 세고 실증이 리셋된다
+TEST(WarmupInitGate, StrictHoldsStillCountersWhenImuNotStill)
+{
+    Gate g;
+    g.setParams(testParams());
+    g.setStrict(true, 0.0, 10.0);
+    feed(g, 15, true, true);  // 실증 15 + 축적 5
+    EXPECT_EQ(g.stillStreak(), 15);
+    EXPECT_EQ(g.imuCollected(), 5);
+    g.onSample(true, true, false, 0.1);
+    EXPECT_EQ(g.stillStreak(), 0);
+    EXPECT_EQ(g.imuCollected(), 0);
+    // imu_still=false 만 계속되면 READY 에 못 간다
+    for (int i = 0; i < 100; ++i)
+        g.onSample(true, true, false, 0.2 + 0.01 * i);
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);
+    // imu_still=true 면 다시 센다
+    for (int i = 0; i < 30; ++i)
+        g.onSample(true, true, true, 2.0 + 0.01 * i);
+    EXPECT_EQ(g.verdict(), Verdict::READY);
+}
+
+// ⑩ 엄격 모드에서 imu_still=false 면 조기 폴백도 보류(주행 15표본 넘어도 WAIT)
+TEST(WarmupInitGate, StrictHoldsEarlyFallbackWhenImuNotStill)
+{
+    Gate g;
+    g.setParams(testParams());  // moving_samples=15
+    g.setStrict(true, 0.0, 10.0);
+    for (int i = 0; i < 50; ++i)
+        g.onSample(false, true, false, 0.01 * i);
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);
+    EXPECT_FALSE(g.fellBack());
+    // imu 가 정지가 되는 순간 누적된 주행 실증으로 폴백이 발동한다
+    g.onSample(false, true, true, 0.6);
+    EXPECT_EQ(g.verdict(), Verdict::FALLBACK);
+}
+
+// ⑪ 엄격 모드에서 imu_still=false 면 예산 폴백도 보류, wait_max 지나면 원래 규칙
+TEST(WarmupInitGate, StrictWaitMaxReleasesOriginalRules)
+{
+    Gate g;
+    g.setParams(testParams());  // budget_samples=200
+    g.setStrict(true, 0.0, 10.0);
+    int i = 0;
+    while (g.totalSamples() < 200)
+    {
+        // 정지 문턱(10) 미달 + 주행 문턱(15) 미달을 번갈아, imu_still 은 늘 false
+        g.onSample(true, true, false, 0.01 * i);
+        ++i;
+        g.onSample(false, true, false, 0.01 * i);
+        if (++i > 100000)
+            break;
+    }
+    ASSERT_GE(g.totalSamples(), 200);
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);  // 예산을 넘겨도 보류
+    EXPECT_FALSE(g.fellBack());
+    // wait_max(10 s) 를 넘으면 엄격 모드를 풀고 원래 규칙(예산 폴백)대로
+    g.onSample(true, true, false, 10.5);
+    EXPECT_FALSE(g.strictActive());
+    EXPECT_EQ(g.verdict(), Verdict::FALLBACK);
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
