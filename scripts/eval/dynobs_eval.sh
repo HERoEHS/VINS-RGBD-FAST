@@ -44,15 +44,8 @@ run_one() {
   done
   if [ "$ok" != "1" ]; then
     echo "[$1] VINS 기동 로그에 'publish_camera_pose: 1' 이 없음 — 새로 빌드한 VINS 인지·설정을 확인($ELOG)"
-    kill -INT $EST 2>/dev/null; sleep 2; kill -9 $EST 2>/dev/null
+    kill -INT $EST 2>/dev/null; sleep 2; pkill -9 -P $EST 2>/dev/null; kill -9 $EST 2>/dev/null
     exit 1
-  fi
-  # 외부값 출처: 로봇 설정 폴더 vins/extrinsic.yaml 을 썼으면 그 파일, 아니면 config_file(첫 판에서 한 번)
-  if [ ! -f "$EXTR" ]; then
-    local used
-    used=$(sed -n 's/.*robot extrinsic applied <- \(.*\) (robot_id=.*/\1/p' "$ELOG" | head -1)
-    if [ -n "$used" ] && [ -f "$used" ]; then cp "$used" "$EXTR"; echo "외부값 출처: $used"
-    else cp "$CFG" "$EXTR"; echo "외부값 출처: config_file($CFG_SRC)"; fi
   fi
   sleep 2
   python3 "$SRC/scripts/vins_tum_recorder.py" --topic /vins_estimator/camera_pose --msg-type pose \
@@ -66,6 +59,21 @@ run_one() {
   kill -9 $REC $EST 2>/dev/null
   for P in $(pgrep -f "vins_estimator_nod[e]"); do kill -9 "$P" 2>/dev/null; done
   sleep 4
+  # 외부값 출처(첫 판에서 한 번, 로그가 다 써진 뒤에): 로봇 설정 폴더 vins/extrinsic.yaml 을 썼으면 그 파일,
+  #   로봇 외부값이 없거나 무효라는 줄이 있을 때만 config_file — 둘 다 아니면 조용히 틀린 값을 쓰지 않게 멈춘다(critic 2차).
+  if [ ! -f "$EXTR" ]; then
+    local used
+    used=$(sed -n 's/.*robot extrinsic applied <- \(.*\) (robot_id=.*/\1/p' "$ELOG" | head -1)
+    if [ -n "$used" ] && [ -f "$used" ]; then
+      cp "$used" "$EXTR"; echo "외부값 출처: $used"
+    elif grep -q "VINS extrinsic using image default\|robot extrinsic invalid" "$ELOG"; then
+      cp "$CFG" "$EXTR"; echo "외부값 출처: config_file($CFG_SRC) — 로봇 외부값 없음·무효"
+    else
+      echo "[$1] 외부값 출처를 기동 로그에서 정하지 못함 — 멈춤($ELOG)"; exit 1
+    fi
+    # 궤적(TUM) 옆에도 남긴다 — /tmp 는 재부팅 때 지워진다
+    cp "$EXTR" ~/ros2_ws/bag/${NAME}_extrinsic_used.yaml
+  fi
   local n
   n=$(wc -l < "$OUT" 2>/dev/null || echo 0)
   echo "[$1] $n poses"
@@ -76,5 +84,5 @@ for R in r1 r2 r3; do echo "===== $NAME $R ====="; run_one $R; done
 echo ""
 python3 "$SRC/scripts/eval/dynobs_stationary_eval.py" --extrinsic "$EXTR" \
   ~/ros2_ws/bag/${NAME}_r1.tum ~/ros2_ws/bag/${NAME}_r2.tum ~/ros2_ws/bag/${NAME}_r3.tum
-echo "(자세 분리 평가는 bias_separation.py ... --extrinsic $EXTR — estimate_extrinsic 1 이면 VINS 가 온라인으로 조금씩 고친다)"
+echo "(자세 분리 평가는 bias_separation.py ... --extrinsic ~/ros2_ws/bag/${NAME}_extrinsic_used.yaml — estimate_extrinsic 1 이면 VINS 가 온라인으로 조금씩 고친다)"
 echo "DYNOBS_DONE"
