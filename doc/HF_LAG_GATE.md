@@ -121,6 +121,7 @@
   사용자 결정으로 껐다. 4호기에서 같은 비율일지는 60 s 줄(§3-1)로 본다. 정본: `bag/analysis/vins_reinit_20261130/fix_show_track/replay/RESULT.md`.
 - 꺼서 함께 멈추는 것: `/vins_estimator/key_poses`·`camera_pose`·`camera_pose_visual`·`point_cloud`·`history_cloud`·`feature_img`,
   온라인 외부값 파일 `extrinsic_parameter.txt` 쓰기(`visualization.cpp:232`, estimate_extrinsic 1 이어도). edie9 안에서 이 토픽·파일을 코드로 받는 곳은 없다.
+  예외: `publish_camera_pose: 1` 이면 show_track 0 이어도 `camera_pose`·`camera_pose_visual` 만 나간다(평가 기록용, 운영은 0 — SW1-2155).
 - rviz 로 추적을 볼 때만 로봇 yaml 에서 1 로 바꾸고 VINS 를 다시 켠다(빌드 불필요).
 
 ## 8. 이웃 — 밀림 상한(E-4)

@@ -133,3 +133,95 @@ def test_cli_requires_exactly_one_rbc_arg():
     assert two_args.returncode == 2
     two_rbc = _run_cli('bag', 'a.tum', '--rbc-legacy', '--rbc', '1,0,0,0,1,0,0,0,1')
     assert two_rbc.returncode == 2
+
+
+# ---- critic 1차(REVISE) 반영: 로봇 Kalibr 파일 모양·블록 경계·NaN·stationary 평가 입력 ----
+ROBOT_EXTRINSIC = """%YAML:1.0
+# 카메라–IMU 외부값 = 로봇에서 Kalibr 로 잰 값 (주석에 extrinsicRotation: [1, 2] 가 있어도 속지 않아야 한다)
+robot_id: "4"
+source: "kalibr"
+extrinsicRotation: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [ 0.00446122,  0.55516174,  0.83173045,
+          -0.99998884,  0.00376815,  0.00284856,
+          -0.00155268, -0.83173387,  0.55517236]
+extrinsicTranslation: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [0.15743242, 0.02787219, -0.07549096]
+td: 0.03523902319346877
+"""
+
+
+def test_load_extrinsic_reads_robot_kalibr_file(tmp_path):
+    R, t = bs.load_extrinsic(_write(tmp_path, 'extrinsic.yaml', ROBOT_EXTRINSIC))
+    assert R[0, 1] == pytest.approx(0.55516174)
+    np.testing.assert_allclose(t, [0.15743242, 0.02787219, -0.07549096])
+    # vio_edie.yaml 기본값과 약 1.3° 다르다 — 어느 파일을 주느냐가 평가 결과를 바꾸는 크기(리뷰 P2-2 와 같은 종류)
+    R_cfg = bs.load_r_bc(VIO_YAML)
+    ang = math.degrees(math.acos(min(1.0, (np.trace(R.T @ R_cfg) - 1) / 2)))
+    assert 1.0 < ang < 1.6
+
+
+def test_load_extrinsic_data_on_next_line(tmp_path):
+    body = ('extrinsicRotation: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n   data:\n'
+            '      [ 1., 0., 0., 0., 1., 0., 0., 0., 1. ]\n')
+    R, t = bs.load_extrinsic(_write(tmp_path, 'nl.yaml', '%YAML:1.0\n' + body))
+    np.testing.assert_allclose(R, np.eye(3))
+    assert t is None
+
+
+def test_load_extrinsic_does_not_steal_next_matrix_data(tmp_path):
+    # 회전 블록에 data 가 없으면 다음 행렬(이동)의 data 를 읽지 말고 오류
+    body = ('extrinsicRotation: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n'
+            'extrinsicTranslation: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n'
+            '   data: [1., 0., 0., 0., 1., 0., 0., 0., 1.]\n')
+    with pytest.raises(ValueError):
+        bs.load_extrinsic(_write(tmp_path, 'steal.yaml', '%YAML:1.0\n' + body))
+
+
+def test_load_extrinsic_rejects_nan(tmp_path):
+    body = ('extrinsicRotation: !!opencv-matrix\n   rows: 3\n   cols: 3\n   dt: d\n'
+            '   data: [nan, 0., 0., 0., 1., 0., 0., 0., 1.]\n')
+    with pytest.raises(ValueError):
+        bs.load_extrinsic(_write(tmp_path, 'nan.yaml', '%YAML:1.0\n' + body))
+
+
+def test_shipped_vio_yaml_keeps_camera_pose_off():
+    # 운영 설정은 카메라 자세를 내지 않는다(평가 스크립트는 사본만 바꾼다)
+    with open(VIO_YAML, encoding='utf-8') as f:
+        lines = [ln.strip() for ln in f if ln.startswith('publish_camera_pose:')]
+    assert lines == ['publish_camera_pose: 0']
+
+
+STATIONARY = os.path.join(ROOT, 'scripts', 'eval', 'dynobs_stationary_eval.py')
+
+
+def test_stationary_eval_requires_extrinsic_source(tmp_path):
+    r = subprocess.run([sys.executable, STATIONARY, 'a.tum'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert r.returncode == 2
+    rot_only = MAT_BODY.split('extrinsicTranslation')[0]
+    no_t = _write(tmp_path, 'not.yaml', '%YAML:1.0\n' + rot_only)  # 회전만 있고 이동 없음
+    r2 = subprocess.run([sys.executable, STATIONARY, '--extrinsic', no_t, 'a.tum'],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert r2.returncode == 2
+
+
+def test_stationary_body_states_uses_given_extrinsic(tmp_path):
+    sys.path.insert(0, os.path.join(HERE, '..', 'eval'))
+    import dynobs_stationary_eval as dse
+    R, t = bs.load_extrinsic(_write(tmp_path, 'extrinsic.yaml', ROBOT_EXTRINSIC))
+    rows = []
+    for k, psi in enumerate((0.0, 0.7, 2.0)):
+        R_wb = Rz(psi)
+        p_wb = np.array([0.1 * k, 0.0, 0.0])
+        R_wc = R_wb @ R
+        p_wc = p_wb + R_wb @ t
+        rows.append([float(k), *p_wc, *mat_to_quat_xyzw(R_wc)])
+    A = np.array(rows)
+    _, _, yaw, z = dse.body_states(A, R, t)
+    np.testing.assert_allclose(np.unwrap(yaw), [0.0, 0.7, 2.0], atol=1e-6)
+    np.testing.assert_allclose(z - z[0], 0.0, atol=1e-9)  # 수평 이동이면 축 높이 그대로

@@ -32,8 +32,10 @@
        (--extrinsic <yaml> | --rbc r11,r12,...,r33 | --rbc-legacy)  ← 회전 출처 중 정확히 하나 필수
        영점 기록 = 로봇 데이터 폴더 logs/imu_offsets/<UTC 시각>Z.yaml(edieOS /var/lib/edie/data, Ubuntu ~/.edie) — 그 기동의 로그
        "[IMU-CALIB] 영점 기록: <경로>" 로 고른다(RTC 없어 이름 시각이 틀릴 수 있음, README 참고, #SW1-1959).
-       궤적을 만든 실행의 카메라-IMU 회전을 준다: 새 궤적은 --extrinsic config/elp_stereo_edie/vio_edie.yaml
-       (또는 그 실행이 기록 폴더에 쓴 extrinsic_parameter.txt — show_track 1 일 때만 써짐), 옛 vio_edie.yaml 로 만든 궤적은 --rbc-legacy.
+       궤적을 만든 실행이 실제로 쓴 카메라-IMU 회전을 준다: 그 실행의 VINS 기동 로그 "robot extrinsic applied <- <경로>"
+       의 파일(dynobs_eval.sh 는 <로그 폴더>/extrinsic_used.yaml 로 남긴다), 그 줄이 없으면 그 실행의 config_file(vio_edie.yaml).
+       로봇 설정 폴더에 vins/extrinsic.yaml 이 있으면 VINS 는 vio_edie.yaml 대신 그 값을 쓴다(이 PC .224 Kalibr 값은 1.28° 다름).
+       옛 vio_edie.yaml 로 만든 궤적은 --rbc-legacy.
 """
 import argparse
 import math
@@ -65,10 +67,12 @@ def _Rz2(psi):  # 수평 2D 회전
 
 
 def _as_rotation(R, origin):
-    """3×3 이 회전행렬인지(R·Rᵀ≈I, det≈+1) 확인. 아니면 오류."""
+    """3×3 이 회전행렬인지(유한값, R·Rᵀ≈I, det≈+1) 확인. 아니면 오류."""
     R = np.asarray(R, dtype=float)
     if R.shape != (3, 3):
         raise ValueError(f"R_BC 가 3×3 이 아님 ({origin}): shape={R.shape}")
+    if not np.all(np.isfinite(R)):  # NaN 은 아래 비교(nan > 1e-3 = False)를 그냥 통과하므로 먼저 막는다
+        raise ValueError(f"R_BC 에 유한하지 않은 값 ({origin})")
     orth_err = float(np.abs(R @ R.T - np.eye(3)).max())
     det = float(np.linalg.det(R))
     if orth_err > 1e-3 or abs(det - 1.0) > 1e-3:
@@ -77,22 +81,55 @@ def _as_rotation(R, origin):
     return R
 
 
-def load_r_bc(path):
-    """vio_edie.yaml 또는 VINS 가 기록 폴더에 쓰는 extrinsic_parameter.txt 에서 R_bc 를 읽는다.
-    둘 다 OpenCV FileStorage yaml(첫 줄 %YAML:1.0 일 수 있음)이고 extrinsicRotation 의 data 9개를 쓴다."""
+def _opencv_matrix(text, key, path):
+    """OpenCV FileStorage yaml 글에서 맨 앞 칸 키(key)의 !!opencv-matrix data 를 읽는다. 키가 없으면 None.
+    그 키의 블록(다음 맨 앞 칸 키 전까지) 안에서만 찾는다 — 블록에 data 가 없을 때 다음 행렬의 data 를
+    잘못 읽지 않게. data 가 다음 줄에서 시작하거나 여러 줄에 걸쳐도 된다."""
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if re.match(rf'^{key}\s*:', l)), None)
+    if start is None:
+        return None
+    block = []
+    for line in lines[start + 1:]:
+        if re.match(r'^[A-Za-z_]\w*\s*:', line):  # 다음 맨 앞 칸 키 — 이 행렬 블록 끝
+            break
+        block.append(line)
+    body = '\n'.join(block)
+    m = re.search(r'\bdata\s*:\s*\[([^\]]*)\]', body, re.S)
+    if not m:
+        raise ValueError(f"{key} data 없음: {path}")
+    vals = [float(v) for v in re.split(r'[,\s]+', m.group(1).strip()) if v]
+    rows = re.search(r'\brows\s*:\s*(\d+)', body)
+    cols = re.search(r'\bcols\s*:\s*(\d+)', body)
+    shape = (int(rows.group(1)), int(cols.group(1))) if rows and cols else None
+    if shape is not None and shape[0] * shape[1] != len(vals):
+        raise ValueError(f"{key} data 개수({len(vals)})가 rows×cols{shape} 와 다름: {path}")
+    return np.array(vals, dtype=float).reshape(shape) if shape else np.array(vals, dtype=float)
+
+
+def load_extrinsic(path):
+    """카메라-IMU 외부값 파일에서 (R_bc 3×3, t_bc 3 또는 None) 을 읽는다.
+    읽는 파일: vio_edie.yaml(config_file), 로봇 설정 폴더 vins/extrinsic.yaml(Kalibr 값 — VINS 기동 로그
+    "robot extrinsic applied <- <경로>" 의 그 파일), VINS 가 쓰는 extrinsic_parameter.txt. 모두 OpenCV FileStorage yaml
+    (첫 줄 %YAML:1.0 일 수 있음)이고 extrinsicRotation(3×3)·extrinsicTranslation(3×1) 을 쓴다."""
     with open(path, 'r', encoding='utf-8') as f:
-        text = '\n'.join(line.split('#', 1)[0] for line in f)
-    # 주석의 키 이름·대괄호를 피하려고 주석을 뺀 뒤 찾는다.
-    m_key = re.search(r'^[ \t]*extrinsicRotation[ \t]*:', text, re.MULTILINE)
-    if not m_key:
+        # 주석의 키 이름·대괄호에 속지 않게 주석을 먼저 뺀다
+        text = '\n'.join(line.split('#', 1)[0].rstrip() for line in f)
+    R = _opencv_matrix(text, 'extrinsicRotation', path)
+    if R is None:
         raise ValueError(f"extrinsicRotation 키 없음: {path}")
-    m_data = re.search(r'^[ \t]*data[ \t]*:[ \t]*\[([^\]]*)\]', text[m_key.end():], re.MULTILINE)
-    if not m_data:
-        raise ValueError(f"extrinsicRotation data 없음: {path}")
-    vals = [float(v) for v in re.split(r'[,\s]+', m_data.group(1).strip()) if v]
-    if len(vals) != 9:
-        raise ValueError(f"extrinsicRotation data 가 9개가 아님({len(vals)}개): {path}")
-    return _as_rotation(np.array(vals).reshape(3, 3), path)
+    R = _as_rotation(R.reshape(3, 3) if R.size == 9 else R, path)
+    t = _opencv_matrix(text, 'extrinsicTranslation', path)
+    if t is not None:
+        t = t.reshape(-1)
+        if t.size != 3 or not np.all(np.isfinite(t)):
+            raise ValueError(f"extrinsicTranslation 이 유한한 3개가 아님: {path}")
+    return R, t
+
+
+def load_r_bc(path):
+    """load_extrinsic 의 회전만."""
+    return load_extrinsic(path)[0]
 
 
 def leg_abs_max(names, positions):
@@ -297,7 +334,8 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--extrinsic', metavar='YAML',
                    help='그 궤적을 만든 카메라-IMU 회전 파일 (vio_edie.yaml 또는 extrinsic_parameter.txt)')
-    g.add_argument('--rbc', metavar='r11,r12,...,r33', help='카메라→바디 회전 9개 직접 지정')
+    g.add_argument('--rbc', metavar='r11,r12,...,r33',
+                   help='카메라→바디 회전 9개 직접 지정(음수로 시작하면 --rbc=-0.1,... 처럼 = 로 붙인다)')
     g.add_argument('--rbc-legacy', action='store_true', help='옛 vio_edie.yaml 행렬(R_BC_LEGACY)')
     args = ap.parse_args()
 

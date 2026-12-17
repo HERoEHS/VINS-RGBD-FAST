@@ -764,6 +764,11 @@ private:
             if (relo_msg != nullptr)
                 pubRelocalization(estimator);
 
+            // [SW1-2155 P2-1] 평가 기록용 카메라 자세 — show_track 0 이어도 publish_camera_pose 면 이것만 낸다.
+            //   잠금 안에서 낸다: 푼 뒤 읽으면 그 사이 영상 재시작(clearState)과 겹칠 수 있다(critic 1차).
+            if (!SHOW_TRACK && PUBLISH_CAMERA_POSE)
+                pubCameraPose(estimator, header);
+
             lag_cap_mon_.onProcessed(lag_cap_gap_s, t_lag_cap_hold.toc() / 1000.0);  // toc 는 ms
             m_backend.unlock();
 
@@ -773,11 +778,6 @@ private:
                 pubCameraPose(estimator, header);
                 pubPointCloud(estimator, header);
                 visualizeFeatureFilter(feature_msg.second, feature_time);
-            }
-            else if (PUBLISH_CAMERA_POSE)
-            {
-                // 평가 기록용 — 추적 그림·점구름 없이 카메라 자세만(운영 부하 조건과 가깝게).
-                pubCameraPose(estimator, header);
             }
 
             static int    cnt_frame          = 0;
