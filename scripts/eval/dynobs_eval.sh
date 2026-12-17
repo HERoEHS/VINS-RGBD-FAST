@@ -15,13 +15,16 @@ source ~/ros2_ws/install/setup.bash
 set -u
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CFG=$SRC/config/elp_stereo_edie/vio_edie.yaml
+# 키가 없으면 sed 가 아무 일도 안 해 조용히 0줄을 기록하므로 먼저 확인하고 멈춘다.
+grep -q '^publish_camera_pose:' "$CFG" || { echo "publish_camera_pose 키 없음: $CFG"; exit 1; }
 LOG=/tmp/dynobs_$NAME
 mkdir -p "$LOG"
 export VINS_BG_LOG=1
-# 재생 중 hf TF만 끄고 종료 시 원복 (검증 run 공통 관례)
+# 재생 중 hf TF만 끄고 카메라 자세 발행만 켜고 종료 시 원복 (검증 run 공통 관례)
 cp "$CFG" "$LOG/cfg.bak"
 trap 'cp "$LOG/cfg.bak" "$CFG"' EXIT
 sed -i "s/^publish_hf_body_tf: ./publish_hf_body_tf: 0/" "$CFG"
+sed -i "s/^publish_camera_pose: ./publish_camera_pose: 1/" "$CFG"
 
 run_one() {
   local OUT=~/ros2_ws/bag/${NAME}_$1.tum

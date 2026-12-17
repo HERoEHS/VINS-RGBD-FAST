@@ -16,8 +16,8 @@ source /opt/ros/humble/setup.bash
 | `vio_timeseries.py <out_dir>` | 위와 동일 | 시간별 \|pos\| (발산이 점진/급격인지) |
 | `imu_motion.py [bag] [imu_topic]` | 입력 bag의 IMU | 15초 윈도우별 회전(gyro)·병진여기(accel std) |
 | `depth_check.py [bag] [depth_topic] [n]` | 입력 bag의 depth(32FC1 m) | 거리 구간별 유효 픽셀 비율 |
-| `bias_separation.py <bag> <tum...> [--yaml]` | 입력 bag + VINS camera_pose TUM(들) | **정지 자세 오차를 p(캘리브 bias 아티팩트, QC)와 진짜 자세 드리프트로 분리** (SW1-1837) |
-| `dynobs_eval.sh <bag이름>` | 정지+동적 장애물 bag (프로토콜: `scratchpad/dynobs_protocol.md`) | 재생 3run + 무운동 기준 판정 원버튼 (SW1-1837) |
+| `bias_separation.py <bag> <tum...> [--yaml] (--extrinsic <yaml> \| --rbc ... \| --rbc-legacy)` | 입력 bag + VINS camera_pose TUM(들) + 그 궤적의 카메라-IMU 회전 | **정지 자세 오차를 p(캘리브 bias 아티팩트, QC)와 진짜 자세 드리프트로 분리** (SW1-1837) |
+| `dynobs_eval.sh <bag이름>` | 정지+동적 장애물 bag (프로토콜: `scratchpad/dynobs_protocol.md`) | 재생 3run + 무운동 기준 판정 원버튼 (SW1-1837). `/vins_estimator/camera_pose` 는 `publish_camera_pose: 1` 또는 `show_track: 1` 일 때만 발행되므로 이 스크립트는 재생 동안 `publish_camera_pose` 를 1 로 켠다 |
 | `gt_xy_eval.py <bag> [vins.tum ...]` | GT 포함 bag(v13~v15) + VINS `/vins_estimator/odometry` TUM(들) | **핀 규약 xy 오차**(08-10 REPORT 재현): GT=`map→apriltag_gt_camera`∘정적 `gt/base_footprint`, 휠 대조군, 창별 RMS/med/p95/max. 휠만 돌려 RMS 0.475 m가 나오면 평가기 정상 (SW1-1828) |
 | `replay_one.sh <label> <cfg> <bag> <out>` | `TASK_WS`(설치본 위치), 선택 `RECORD_TF=1`·`REPLAY_DOMAIN`(기본 77 — 다른 세션과 동시 재생이면 세션마다 다른 값)·`REPLAY_TOPICS`(재생할 토픽만 — 라이브 VINS 출력이 녹화된 실기 bag 은 입력 토픽만 틀어야 기록이 섞이지 않음, 10-01) | 1런 재생: `env -i` + 전용 도메인(잔존 노드 있으면 중단) + 바이너리·설정 md5 기록 → TUM·로그·meta(reboot/crash 수). 백그라운드 SIGINT 무시 함정을 피해 실제 PID로 정상 종료 (SW1-1828) |
 | `tf_kpi_check.py <gt_bag> <out> <label...>` | `RECORD_TF=1`로 녹화한 `<label>.tfbag` | `map→body`∘정적 `vins/base_footprint` TF 경로와 odometry+레버 경로 비교, GT RMS, 시작 오차 대 R·LEVER. ⚠️원시 KPI에는 표시 앵커 레버 편향 약 9.3 cm가 공통으로 얹혀 있음(SW1-1828 critic) |
@@ -38,9 +38,18 @@ source /opt/ros/humble/setup.bash
 성립 조건: 정지가 여러 heading + heading-시간 비상관(`bag_acceptance_check.py` C6~C8). 미충족 시
 `corr(t,\|ψ\|)` 경고. p 추정은 드리프트-프리 클러스터(차분) 우선, 잔차 큰 run은 낮은 신뢰.
 ```bash
+# 새 궤적(현재 vio_edie.yaml 기준)
 python3 scripts/eval/bias_separation.py ~/ros2_ws/bag/<bag> gv_r1.tum gv_r2.tum gv_r3.tum \
+  --extrinsic config/elp_stereo_edie/vio_edie.yaml \
   --yaml ~/.edie/logs/imu_offsets/<녹화 직전 부팅의 UTC 시각>Z.yaml
+# 옛 vio_edie.yaml 로 만든 궤적
+python3 scripts/eval/bias_separation.py ~/ros2_ws/bag/<bag> old_r1.tum \
+  --rbc-legacy
 ```
+회전 인자(`--extrinsic` / `--rbc` / `--rbc-legacy`)는 궤적을 만든 실행의 카메라-IMU 회전을 줘야 한다
+(`/vins_estimator/camera_pose` 는 카메라 자세라 몸체 자세로 바꿀 때 필요). `estimate_extrinsic: 1` 이면 VINS 가
+회전을 조금씩 고치므로, 그 실행이 기록 폴더에 쓴 `extrinsic_parameter.txt` 가 있으면 `--extrinsic` 로 그것을
+주는 게 가장 가깝다(이 파일은 `show_track: 1` 일 때만 써진다 — `publish_camera_pose` 만 켠 실행에는 없으니 그때는 `vio_edie.yaml`). `--rbc` 는 9개를 쉼표로 직접 줄 때만 쓴다.
 `--yaml` 에는 **그 녹화를 한 IMU 노드 기동의 영점 기록**을 준다 — 로봇의 `~/.edie/logs/imu_offsets/`
 (환경변수 `EDIE_IMU_OFFSET_LOG_DIR` 로 바뀔 수 있음)에 노드가 뜰 때마다 UTC 시각 이름(`YYYY-MM-DD_HH-MM-SSZ.yaml`,
 같은 초면 `_1`…)으로 하나씩 남고 최근 30개만 유지된다.

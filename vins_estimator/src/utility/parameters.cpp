@@ -171,6 +171,7 @@ int MIN_DIST;
 int FREQ;
 double F_THRESHOLD;
 int SHOW_TRACK;
+int PUBLISH_CAMERA_POSE;
 int EQUALIZE;
 int FISHEYE;
 std::string FISHEYE_MASK;
@@ -257,6 +258,11 @@ void readParameters(rclcpp::Node* node)
     FREQ = fsSettings["freq"];
     F_THRESHOLD = fsSettings["F_threshold"];
     SHOW_TRACK = fsSettings["show_track"];
+    // 키가 없으면 0 — 없는 옛 설정 파일에서도 카메라 자세가 저절로 켜지지 않게.
+    PUBLISH_CAMERA_POSE = 0;
+    if (!fsSettings["publish_camera_pose"].empty())
+        PUBLISH_CAMERA_POSE = fsSettings["publish_camera_pose"];
+    RCLCPP_INFO(node->get_logger(), "show_track: %d, publish_camera_pose: %d", SHOW_TRACK, PUBLISH_CAMERA_POSE);
     EQUALIZE = fsSettings["equalize"];
     FISHEYE = fsSettings["fisheye"];
 

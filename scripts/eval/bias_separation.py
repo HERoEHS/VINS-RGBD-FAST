@@ -29,22 +29,23 @@
 
 라이브러리(import)로도, CLI로도 쓴다.
   CLI: python3 bias_separation.py <bag> <tum...> [--yaml <영점 기록 yaml>]
+       (--extrinsic <yaml> | --rbc r11,r12,...,r33 | --rbc-legacy)  ← 회전 출처 중 정확히 하나 필수
        영점 기록 = 로봇 ~/.edie/logs/imu_offsets/<UTC 시각>Z.yaml — 그 기동의 로그
        "[IMU-CALIB] 영점 기록: <경로>" 로 고른다(RTC 없어 이름 시각이 틀릴 수 있음, README 참고, #SW1-1959).
+       궤적을 만든 실행의 카메라-IMU 회전을 준다: 새 궤적은 --extrinsic config/elp_stereo_edie/vio_edie.yaml
+       (또는 그 실행이 기록 폴더에 쓴 extrinsic_parameter.txt — show_track 1 일 때만 써짐), 옛 vio_edie.yaml 로 만든 궤적은 --rbc-legacy.
 """
 import argparse
 import math
+import re
 
 import numpy as np
-from rosbag2_py import SequentialReader, StorageOptions, ConverterOptions
-from rclpy.serialization import deserialize_message
-from sensor_msgs.msg import Imu, JointState
-from nav_msgs.msg import Odometry
 
-# vio_edie.yaml extrinsicRotation = R_bc (카메라→IMU/바디)
-R_BC = np.array([[0.06190178, 0.59267346, 0.80306061],
-                 [-0.99551980, -0.02095485, 0.09220204],
-                 [0.07147371, -0.80517021, 0.58872102]])
+# 옛 vio_edie.yaml extrinsicRotation = R_bc (카메라→IMU/바디) — 옛 vio_edie.yaml 로 만든 궤적용.
+# 새 기본 설정으로 만든 궤적에 쓰면 수평 자세가 약 4.26° 기울어 보인다.
+R_BC_LEGACY = np.array([[0.06190178, 0.59267346, 0.80306061],
+                        [-0.99551980, -0.02095485, 0.09220204],
+                        [0.07147371, -0.80517021, 0.58872102]])
 # 정지 판정 임계 (bag_acceptance_check 와 동일 기준)
 GYR_MAX, ACC_STD, WIN, STEP = 0.05, 0.15, 0.6, 0.2
 LEG_MOTION_MAX = 2.0  # [deg] 정지 창 내 다리 움직임 폭 상한 — 초과 시 그 정지는 오염
@@ -63,6 +64,37 @@ def _Rz2(psi):  # 수평 2D 회전
     return np.array([[c, -s], [s, c]])
 
 
+def _as_rotation(R, origin):
+    """3×3 이 회전행렬인지(R·Rᵀ≈I, det≈+1) 확인. 아니면 오류."""
+    R = np.asarray(R, dtype=float)
+    if R.shape != (3, 3):
+        raise ValueError(f"R_BC 가 3×3 이 아님 ({origin}): shape={R.shape}")
+    orth_err = float(np.abs(R @ R.T - np.eye(3)).max())
+    det = float(np.linalg.det(R))
+    if orth_err > 1e-3 or abs(det - 1.0) > 1e-3:
+        raise ValueError(
+            f"R_BC 가 회전행렬이 아님 ({origin}): |R·Rᵀ−I|max={orth_err:.3e}, det={det:.6f}")
+    return R
+
+
+def load_r_bc(path):
+    """vio_edie.yaml 또는 VINS 가 기록 폴더에 쓰는 extrinsic_parameter.txt 에서 R_bc 를 읽는다.
+    둘 다 OpenCV FileStorage yaml(첫 줄 %YAML:1.0 일 수 있음)이고 extrinsicRotation 의 data 9개를 쓴다."""
+    with open(path, 'r', encoding='utf-8') as f:
+        text = '\n'.join(line.split('#', 1)[0] for line in f)
+    # 주석의 키 이름·대괄호를 피하려고 주석을 뺀 뒤 찾는다.
+    m_key = re.search(r'^[ \t]*extrinsicRotation[ \t]*:', text, re.MULTILINE)
+    if not m_key:
+        raise ValueError(f"extrinsicRotation 키 없음: {path}")
+    m_data = re.search(r'^[ \t]*data[ \t]*:[ \t]*\[([^\]]*)\]', text[m_key.end():], re.MULTILINE)
+    if not m_data:
+        raise ValueError(f"extrinsicRotation data 없음: {path}")
+    vals = [float(v) for v in re.split(r'[,\s]+', m_data.group(1).strip()) if v]
+    if len(vals) != 9:
+        raise ValueError(f"extrinsicRotation data 가 9개가 아님({len(vals)}개): {path}")
+    return _as_rotation(np.array(vals).reshape(3, 3), path)
+
+
 def leg_abs_max(names, positions):
     """한 /joint_states 메시지에서 다리 관절 |각|의 최대값[rad].
     다리 관절이 없으면 None — 몸통 가상 관절(body_lift/body_pitch)만 담은 메시지가
@@ -73,6 +105,11 @@ def leg_abs_max(names, positions):
 
 def read_bag(bag_path):
     """bag → 정지 검출·heading·다리 게이팅에 필요한 배열 묶음."""
+    # rosbag2_py·rclpy·메시지 패키지가 없는 환경(순수 계산 시험)에서도 모듈 import 가 되게 지연한다.
+    from rosbag2_py import SequentialReader, StorageOptions, ConverterOptions
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import Imu, JointState
+    from nav_msgs.msg import Odometry
     r = SequentialReader()
     r.open(StorageOptions(uri=bag_path, storage_id='sqlite3'), ConverterOptions('cdr', 'cdr'))
     ts, acc, gyr = [], [], []
@@ -138,9 +175,10 @@ def detect_stops(bag):
     return out
 
 
-def stop_observations(bag, tum):
+def stop_observations(bag, tum, r_bc):
     """정지별 관측 (t_rel, ψ_rel[rad], m_horiz[2]) — 다리 움직인 정지·GT 미매칭 제외.
-      m = R_wb · u_meas 의 수평 성분. ψ = 초기 정지 대비 상대 heading(VINS 자세 기준)."""
+      m = R_wb · u_meas 의 수평 성분. ψ = 초기 정지 대비 상대 heading(VINS 자세 기준).
+      r_bc: 그 궤적을 만든 VINS 의 카메라→바디 회전(호출자가 골라 넘긴다)."""
     d = np.loadtxt(tum)
     t0 = bag['ts'][0]
     vt = d[:, 0] - t0
@@ -152,7 +190,7 @@ def stop_observations(bag, tum):
         i = int(np.argmin(np.abs(vt - tc)))
         if abs(vt[i] - tc) > 0.5:
             continue
-        R_wb = _quat2R(d[i, 4:8]) @ R_BC.T
+        R_wb = _quat2R(d[i, 4:8]) @ r_bc.T
         psi = math.atan2(R_wb[1, 0], R_wb[0, 0])
         if psi0 is None:
             psi0 = psi
@@ -223,9 +261,9 @@ def heading_confound(obs):
     return float(np.corrcoef(t, d)[0, 1])
 
 
-def separate(bag, tum):
+def separate(bag, tum, r_bc):
     """한 run 종합 결과 dict — 라이브러리 진입점."""
-    obs = stop_observations(bag, tum)
+    obs = stop_observations(bag, tum, r_bc)
     if len(obs) < 4:
         return dict(n=len(obs), error='관측 정지 4개 미만 — 분리 불가')
     p_c, res_c, npts, spread = estimate_p_cluster(obs)
@@ -255,7 +293,29 @@ def main():
     ap.add_argument('bag')
     ap.add_argument('tums', nargs='+')
     ap.add_argument('--yaml', default=None, help='이 녹화 부팅의 영점 기록 ~/.edie/logs/imu_offsets/<UTC시각>Z.yaml — 레벨링 각↔p 교차검증')
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument('--extrinsic', metavar='YAML',
+                   help='그 궤적을 만든 카메라-IMU 회전 파일 (vio_edie.yaml 또는 extrinsic_parameter.txt)')
+    g.add_argument('--rbc', metavar='r11,r12,...,r33', help='카메라→바디 회전 9개 직접 지정')
+    g.add_argument('--rbc-legacy', action='store_true', help='옛 vio_edie.yaml 행렬(R_BC_LEGACY)')
     args = ap.parse_args()
+
+    if args.extrinsic:
+        r_bc = load_r_bc(args.extrinsic)
+        origin = args.extrinsic
+    elif args.rbc:
+        try:
+            vals = [float(v) for v in args.rbc.split(',')]
+        except ValueError:
+            ap.error('--rbc 는 쉼표로 구분한 숫자 9개여야 함')
+        if len(vals) != 9:
+            ap.error(f'--rbc 는 9개여야 함({len(vals)}개)')
+        r_bc = _as_rotation(np.array(vals).reshape(3, 3), '--rbc')
+        origin = '--rbc'
+    else:
+        r_bc = _as_rotation(R_BC_LEGACY, '--rbc-legacy')
+        origin = '--rbc-legacy (옛 vio_edie.yaml)'
+    print(f"R_BC 출처={origin} 행렬={[round(float(x), 6) for x in r_bc.flatten()]}")
 
     bag = read_bag(args.bag)
     lvl = None
@@ -267,7 +327,7 @@ def main():
     ps = []
     for tum in args.tums:
         name = tum.split('/')[-1]
-        r = separate(bag, tum)
+        r = separate(bag, tum, r_bc)
         if r.get('error'):
             print(f"[{name}] {r['error']}"); continue
         flag = '' if abs(r['confound']) < 0.5 else '  ⚠️heading-시간 뒤엉킴(성립조건 약함)'

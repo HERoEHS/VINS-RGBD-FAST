@@ -774,6 +774,11 @@ private:
                 pubPointCloud(estimator, header);
                 visualizeFeatureFilter(feature_msg.second, feature_time);
             }
+            else if (PUBLISH_CAMERA_POSE)
+            {
+                // 평가 기록용 — 추적 그림·점구름 없이 카메라 자세만(운영 부하 조건과 가깝게).
+                pubCameraPose(estimator, header);
+            }
 
             static int    cnt_frame          = 0;
             static double whole_process_time = 0;

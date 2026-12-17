@@ -60,6 +60,8 @@ extern int             MIN_DIST;
 extern int             FREQ;
 extern double          F_THRESHOLD;
 extern int             SHOW_TRACK;
+// [SW1-1837] 평가 기록용 — 1 이면 show_track 0 이어도 /vins_estimator/camera_pose 만 발행. 운영은 0.
+extern int             PUBLISH_CAMERA_POSE;
 extern int             EQUALIZE;
 extern int             FISHEYE;
 extern std::string     FISHEYE_MASK;

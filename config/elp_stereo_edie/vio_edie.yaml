@@ -119,6 +119,8 @@ F_threshold: 1.0
 #   뒷단 줄에서 프레임마다 돌아 밀림을 키움(PC 재생 v16 4.5배: 밀림 중앙 −63 %·CPU −9.5~−15 %, 위치 계산은 그대로).
 #   1 이면 온라인 외부값 파일(extrinsic_parameter.txt) 쓰기도 함께 켜짐. rviz 로 볼 때만 1 (doc/HF_LAG_GATE.md §7).
 show_track: 0
+# 평가 기록용 — 1 이면 show_track 0 이어도 /vins_estimator/camera_pose 발행. 운영은 0
+publish_camera_pose: 0
 equalize: 1 #0
 fisheye: 0
 

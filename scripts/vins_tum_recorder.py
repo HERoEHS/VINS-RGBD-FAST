@@ -11,6 +11,7 @@
 #   GT(apriltag_gt_camera)는 '카메라' 포즈다. 추정도 '카메라'(/vins_estimator/camera_pose)로 맞추면
 #   같은 물리점이라 evo -a(SE3 정렬) 한 번으로 두 월드 원점 차이만 풀려 깔끔하게 비교된다.
 #   (body로 비교하려면 카메라-IMU extrinsic 보정이 추가로 필요 → 그땐 --topic /vins_estimator/odometry --msg-type odom)
+#   ⚠️ /vins_estimator/camera_pose 는 설정의 publish_camera_pose: 1 또는 show_track: 1 일 때만 발행된다(기본은 0).
 #
 # [시각(stamp)]
 #   TUM stamp는 메시지 header.stamp(=bag 재생 시각)를 그대로 쓰므로, GT와 같은 bag 시계 위에 찍힌다.
@@ -46,7 +47,7 @@ from nav_msgs.msg import Odometry
 def parse_args(argv):
     p = argparse.ArgumentParser(description="VINS pose → TUM trajectory recorder")
     p.add_argument("--topic", default="/vins_estimator/camera_pose",
-                   help="구독할 토픽 (기본: /vins_estimator/camera_pose)")
+                   help="구독할 토픽 (기본: /vins_estimator/camera_pose — publish_camera_pose: 1 또는 show_track: 1 일 때만 발행)")
     p.add_argument("--msg-type", choices=["pose", "odom"], default="pose",
                    help="pose=PoseStamped, odom=nav_msgs/Odometry (기본: pose)")
     p.add_argument("--output", default="~/ros2_ws/bag/vins_camera.tum",
