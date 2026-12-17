@@ -212,6 +212,7 @@ def parse_log(path):
         "crash_markers": 0,
         "reboot_non_rest": 0,
         "system_reboot": 0,
+        "reboot_ts": [],   # 해가 내려간 시각(failure detection 재부팅) — 해가 선 구간의 끝
     }
     if not path or not os.path.exists(path):
         return events
@@ -229,6 +230,8 @@ def parse_log(path):
             t = float(m.group(1))
             if events["log_end"] is None or t > events["log_end"]:
                 events["log_end"] = t
+            if "system reboot" in line:
+                events["reboot_ts"].append(t)
             if "[REST-PAUSE] 멈춤" in line:
                 events["pauses"].append(t)
             elif "[REST-PAUSE] 재개" in line:
@@ -255,11 +258,13 @@ def parse_log(path):
     return events
 
 
-def nonlinear_intervals(init_ends, pauses, log_end):
+def nonlinear_intervals(init_ends, pauses, log_end, reboots=()):
     ivs = []
+    # 해가 선 구간은 다음 멈춤 또는 다음 VINS 자체 재부팅(failure detection) 중 먼저 오는 것에서 끝난다
+    ends = sorted(list(pauses) + list(reboots))
     for t_i in init_ends:
         end = None
-        for p in pauses:
+        for p in ends:
             if p > t_i:
                 end = p
                 break
@@ -277,13 +282,16 @@ def nonlinear_intervals(init_ends, pauses, log_end):
     return merged
 
 
-def expected_pauses(want_intervals, nl_intervals):
+def expected_pauses(want_intervals, nl_intervals, reboots=()):
     out = []
     for rise, fall in want_intervals:
         best = None
         for s, e in nl_intervals:
             cand = max(rise, s)
             # 해가 선 구간은 실제 멈춤에서 끝나는데, 그 멈춤이 격자 박자 차이로 기대보다 먼저 올 수 있다 — 한 칸 여유
+            # 그 순간 바로 뒤 VINS 자체 재부팅이 나면 트래커가 잠금을 얻을 때 이미 INITIAL 이라 거부된다 → 다음 구간으로
+            if any(cand - TICK_TOL_S <= rb <= cand + WAKE_TOL_S for rb in reboots):
+                continue
             if cand < min(fall, e + TICK_TOL_S) - 1e-9:
                 if best is None or cand < best:
                     best = cand
@@ -368,8 +376,8 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
     publishes, segments = parse_inject(inject_path)
     ev = parse_log(log_path)
     rises, falls, want_intervals, pub_times = simulate_expected(publishes, segments)
-    nl_ivs = nonlinear_intervals(ev["init_ends"], ev["pauses"], ev["log_end"])
-    exp_pauses = expected_pauses(want_intervals, nl_ivs)
+    nl_ivs = nonlinear_intervals(ev["init_ends"], ev["pauses"], ev["log_end"], ev["reboot_ts"])
+    exp_pauses = expected_pauses(want_intervals, nl_ivs, ev["reboot_ts"])
     pauses = ev["pauses"]
     resumes = ev["resumes"]
     dawns = ev["dawns"]
@@ -377,16 +385,19 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
     proc = parse_proc(proc_path)
 
     checks = {}
+    # 들림 장면이면 깸 뒤 일부러 기다린다(들린 동안 초기화 보류, 상한 lift_hold_max) — C1 창을 넓히고 C5 는 C10 에 맡긴다
+    lift_mode = bool(parse_lift_periods(inject_path))
+    deadlock_s = max(DAWN_DEADLOCK_S, lift_hold_max + 5.0) if lift_mode else DAWN_DEADLOCK_S
 
     # ── C1 교착 0 ────────────────────────────────────────────────────────────
     c1_problems = []
     log_end = ev["log_end"]
     for r, why in resumes:
-        if log_end - r <= DAWN_DEADLOCK_S:
+        if log_end - r <= deadlock_s:
             continue
-        ok = any(r - 1e-6 <= dt <= r + DAWN_DEADLOCK_S + 1e-6 for dt, _ in dawns)
+        ok = any(r - 1e-6 <= dt <= r + deadlock_s + 1e-6 for dt, _ in dawns)
         if not ok:
-            c1_problems.append(f"재개 {r:.2f} 뒤 {DAWN_DEADLOCK_S:.0f}s 안 다시 섬 없음")
+            c1_problems.append(f"재개 {r:.2f} 뒤 {deadlock_s:.0f}s 안 다시 섬 없음")
     if ev["crash_markers"] != 0:
         c1_problems.append(f"crash 표지 {ev['crash_markers']}개")
     tum_note = ""
@@ -431,19 +442,30 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
 
     # ── C3 멈춤 맞춤 ─────────────────────────────────────────────────────────
     c3_problems = []
+    retry_note = 0
+
+    def c3_window_end(e):
+        # 기대 시각 근처에 거부 로그가 있으면(시드 재료 늦음) 재시도 간격 1 s × 2 + 여유까지 허용
+        if any(e - TICK_TOL_S <= rj <= e + WAKE_TOL_S + 1e-6 for rj in ev["rejects"]):
+            return e + 2.0 + WAKE_TOL_S
+        return e + WAKE_TOL_S
     for e in exp_pauses:
-        hits = [p for p in pauses if e - TICK_TOL_S <= p <= e + WAKE_TOL_S + 1e-6]
+        end = c3_window_end(e)
+        hits = [p for p in pauses if e - TICK_TOL_S <= p <= end + 1e-6]
+        if hits and end > e + WAKE_TOL_S and hits[0] > e + WAKE_TOL_S:
+            retry_note += 1
         if len(hits) != 1:
             c3_problems.append(f"기대 {e:.2f} 창에 멈춤 {len(hits)}개")
     unmatched = []
     for p in pauses:
-        if not any(e - TICK_TOL_S <= p <= e + WAKE_TOL_S + 1e-6 for e in exp_pauses):
+        if not any(e - TICK_TOL_S <= p <= c3_window_end(e) + 1e-6 for e in exp_pauses):
             unmatched.append(p)
     if unmatched:
         c3_problems.append("기대 없는 멈춤 " + ",".join(f"{p:.2f}" for p in unmatched[:5]))
     checks["C3"] = Check(
         "C3", "PASS" if not c3_problems else "FAIL",
         f"기대 멈춤 {len(exp_pauses)}개, 실제 {len(pauses)}개 일치"
+        + (f" (그중 {retry_note}개는 시드 재료 늦어 거부 뒤 재시도로 멈춤)" if retry_note else "")
         if not c3_problems else "; ".join(c3_problems[:6]))
 
     # ── C4 깸 맞춤 ───────────────────────────────────────────────────────────
@@ -490,6 +512,8 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
             c5_v = "PASS" if not pauses else "FAIL"
         else:
             c5_v = "INFO"
+    if lift_mode and c5_v == "FAIL":
+        c5_v, c5_sum = "INFO", c5_sum + " — 들림 장면: 들린 동안 일부러 보류하므로 C10 이 판정"
     checks["C5"] = Check("C5", c5_v, c5_sum)
 
     # ── C6 좌표 이어짐 ────────────────────────────────────────────────────────
@@ -540,6 +564,15 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
             c7_v = "PASS" if slope < 1.0 else "FAIL"
             c7_sum = (f"처음={rss_first/1024:.1f}MB 최대={rss_max/1024:.1f}MB "
                       f"끝={rss_last/1024:.1f}MB 기울기={slope:+.2f}MB/분")
+            # 쉬는 시간 비율 — 깨어 있는 동안은 평소에도 늘어난다(스위치 끈 기준 재생 약 +9 MB/분)
+            paused_s = 0.0
+            for p0 in pauses:
+                nxt = [r for r, _ in resumes if r > p0]
+                paused_s += ((nxt[0] if nxt else proc[-1][0]) - p0)
+            span = max(proc[-1][0] - t_first, 1e-6)
+            if c7_v == "FAIL" and paused_s / span < 0.5:
+                c7_v = "INFO"
+                c7_sum += f" — 쉰 시간 {100*paused_s/span:.0f}% 뿐이라 평소 증가가 섞임(판정 안 함)"
     else:
         c7_v, c7_sum = "INFO", "표본 없음"
     checks["C7"] = Check("C7", c7_v, c7_sum)
@@ -684,8 +717,8 @@ def main(argv=None):
     publishes, segments = parse_inject(args.inject)
     ev = parse_log(args.log)
     rises, falls, want_ivs, _ = simulate_expected(publishes, segments)
-    nl_ivs = nonlinear_intervals(ev["init_ends"], ev["pauses"], ev["log_end"])
-    exp_pauses = expected_pauses(want_ivs, nl_ivs)
+    nl_ivs = nonlinear_intervals(ev["init_ends"], ev["pauses"], ev["log_end"], ev["reboot_ts"])
+    exp_pauses = expected_pauses(want_ivs, nl_ivs, ev["reboot_ts"])
     checks = analyze(args.log, args.inject, args.tum, args.proc,
                      stationary=args.stationary, bag_duration=args.bag_duration,
                      bag_end=args.bag_end, lift_hold_max=args.lift_hold_max)
