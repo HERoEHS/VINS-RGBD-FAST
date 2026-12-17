@@ -118,17 +118,19 @@ td: 0.0126   # (선택) 없으면 vio_edie.yaml 값
 |---|---|---|---|
 | ① | 환경변수 `EDIE_VINS_OUTPUT_DIR` 가 있음 | 그 값 | 씀 |
 | ② | yaml `output_path` 가 비어 있지 않음 | 그 값 | 씀 |
-| ③ | root(edieOS)이고 `/var/lib/edie` 를 쓸 수 있음 | `/var/lib/edie/data/logs/vins` | 안 씀 |
-| ④ | 그 밖(Ubuntu edie 계정) | `~/.edie/logs/vins` | 안 씀 |
-| ⑤ | HOME 도 없음 | 기록 안 함 | 안 씀 |
+| ③ | 환경변수 `EDIE_DATA_ROOT` 가 있음(절대 경로) | `<EDIE_DATA_ROOT>/logs/vins` | 안 씀 |
+| ④ | os 이름이 `edieOS` 이고 `/var/lib/edie` 가 마운트 지점 | `/var/lib/edie/data/logs/vins` | 안 씀 |
+| ⑤ | 그 밖(Ubuntu·모르는 이름) | `~/.edie/logs/vins` | 안 씀 |
+| ⑥ | 폴더를 정할 수 없음(`EDIE_DATA_ROOT` 상대 경로·`edieOS` 인데 마운트 아님·HOME 없음) | 기록 안 함 | 안 씀 |
 
+- 실행 계정(uid)은 보지 않는다(2026-12-17 edieOS 서비스 계정 root → edie). `edieOS` 인데 마운트 지점이 아니면 홈으로 물러서지 않고 기록을 끈다.
 - **외부값 파일**(`extrinsic_parameter.txt`, `estimate_extrinsic: 1`)은 폴더가 있으면 **10 s 에 한 번**만 다시 쓴다(예전엔 발행 프레임마다 — eMMC 마모).
-- **궤적 CSV**(`vins_result_no_loop.csv`)는 발행 프레임마다 한 줄씩 끝없이 붙어 시간당 수 MB 가 쌓인다. 기본 데이터 폴더(재부팅해도 남음)를 채우지 않게, 폴더를 **직접 적었을 때(①·②)만** 쓴다. 평가·bag 재생에서 필요하면 `EDIE_VINS_OUTPUT_DIR=/tmp/vins_edie_output` 처럼 주면 된다.
+- **궤적 CSV**(`vins_result_no_loop.csv`)는 발행 프레임마다 한 줄씩 끝없이 붙어 시간당 수 MB 가 쌓인다. 기본 데이터 폴더(재부팅해도 남음)를 채우지 않게, 폴더를 **직접 적었을 때(①·②)만** 쓴다. `EDIE_DATA_ROOT`(③)는 서비스가 늘 받으므로 명시로 보지 않는다. 평가·bag 재생에서 필요하면 `EDIE_VINS_OUTPUT_DIR=/tmp/vins_edie_output` 처럼 주면 된다.
 
 - 사람이 적은 경로(①·②)는 **마지막 폴더 하나만** 만든다. 부모가 없으면 경고 한 번 뒤 기록을 끈다(옛 yaml 의 `/tmp/vins_edie_output` 이 edieOS 루트에 `/tmp` 를 새로 만들어 CSV 를 쌓지 않게).
 - Ubuntu 개발 로봇: 외부값 파일은 이제 `~/.edie/logs/vins` 에 쌓이고 궤적 CSV 는 기본으로 꺼진다. 평가에 CSV 가 필요하면 `export EDIE_VINS_OUTPUT_DIR=/tmp/vins_edie_output` 처럼 폴더를 지정하고(부모가 있어야 함) 실행한다.
 
-- 폴더를 만들거나 쓸 수 없으면 `VINS output dir unusable` 경고를 **한 번** 남기고 두 파일 모두 끈다. 예전엔 edieOS 에 없는 `/tmp/vins_edie_output` 에 매 프레임 쓰려다 OpenCV `Can't open file` ERROR 가 초당 여러 번 찍혔다(2026-10-18 .127 실측).
+- 폴더를 만들거나 쓸 수 없으면(또는 정할 수 없으면 사유를 찍고) `VINS output dir unusable` 경고를 **한 번** 남기고 두 파일 모두 끈다. 예전엔 edieOS 에 없는 `/tmp/vins_edie_output` 에 매 프레임 쓰려다 OpenCV `Can't open file` ERROR 가 초당 여러 번 찍혔다(2026-10-18 .127 실측).
 - `pose_graph_save_path` 는 그대로다 — edie launch 는 pose_graph 노드를 띄우지 않는다(`loop_closure: 0`).
 
 ## 게이트① 판정 기준

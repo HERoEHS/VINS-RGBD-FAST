@@ -3,7 +3,8 @@
 
 사용:
     python3 bag_acceptance_check.py <bag_경로> [--yaml <영점 기록 yaml>]
-    영점 기록 = 로봇 ~/.edie/logs/imu_offsets/<UTC 시각>Z.yaml (IMU 노드 기동마다 1개, 최근 30개).
+    영점 기록 = 로봇 데이터 폴더 logs/imu_offsets/<UTC 시각>Z.yaml (edieOS /var/lib/edie/data/logs/imu_offsets,
+    Ubuntu ~/.edie/logs/imu_offsets — IMU 노드 기동마다 1개, 최근 30개).
     고르는 법: 그 기동의 로그 "[IMU-CALIB] 영점 기록: <경로>" — RTC 없는 보드는 NTP 전 기동의 이름이 몇 시간 앞설 수 있다
     (scripts/eval/README.md "bias 분리" 절 참고).
     icm20948_ros2/config/imu_offsets.yaml 은 노드가 더 이상 쓰지 않음(값 멈춤, #SW1-1959) — 쓰지 말 것.
@@ -69,7 +70,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('bag')
     ap.add_argument('--yaml', default=None,
-                    help='이 녹화 부팅의 영점 기록 ~/.edie/logs/imu_offsets/<UTC시각>Z.yaml')
+                    help='이 녹화 부팅의 영점 기록 <데이터 폴더>/logs/imu_offsets/<UTC시각>Z.yaml '
+                         '(edieOS /var/lib/edie/data, Ubuntu ~/.edie)')
     args = ap.parse_args()
 
     # ---- 단일 패스 읽기: 내용은 IMU/odom/joints만 역직렬화, 나머지는 개수만 ----

@@ -339,8 +339,10 @@ void readParameters(rclcpp::Node* node)
     }
     else
     {
-        RCLCPP_WARN(node->get_logger(), "VINS output dir unusable ('%s') - extrinsic/trajectory files disabled",
-                    out.dir.c_str());
+        // 폴더를 못 정했으면 사유(why), 정했는데 못 만들거나 못 쓰면 그 경로 — 후자는 대개 권한(root 시절 폴더 등)
+        RCLCPP_WARN(node->get_logger(), "VINS output dir unusable (%s%s) - extrinsic/trajectory files disabled",
+                    out.dir.empty() ? out.why.c_str() : out.dir.c_str(),
+                    out.dir.empty() ? "" : ": cannot create or write - check permissions");
     }
     // 궤적 CSV 는 발행 프레임마다 한 줄씩 끝없이 덧붙는다(시간당 수 MB). 기본 데이터 폴더(eMMC, 재부팅해도 남음)에
     // 쌓이면 디스크를 채우므로, 사람이 폴더를 직접 정했을 때(환경변수·yaml)만 쓴다 — 평가·bag 재생용.
