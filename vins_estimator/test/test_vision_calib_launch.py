@@ -16,7 +16,10 @@ P_LEFT = [401.5, 0.0, 330.25, 0.0, 0.0, 402.5, 260.75, 0.0, 0.0, 0.0, 1.0, 0.0]
 
 @pytest.fixture
 def mod():
-    path = os.path.join(SHARE, 'launch', 'edie', 'edie_vslam.launch.py')
+    # 워크트리에서 돌 때는 시험 옆 소스의 launch 파일을 읽는다(설치본은 메인 ws 를 가리킬 수 있다).
+    path = os.path.join(os.path.dirname(__file__), '..', 'launch', 'edie', 'edie_vslam.launch.py')
+    if not os.path.isfile(path):
+        path = os.path.join(SHARE, 'launch', 'edie', 'edie_vslam.launch.py')
     spec = importlib.util.spec_from_file_location('edie_vslam_under_test', path)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
@@ -24,13 +27,18 @@ def mod():
 
 
 @pytest.fixture(autouse=True)
-def robot_home(monkeypatch, tmp_path):
+def robot_home(mod, monkeypatch, tmp_path):
     """[SW1-1959] 로봇 설정 폴더를 임시 HOME 아래로 — 실제 ~/.config/edie·/var/lib/edie 를 건드리지 않게.
-    실행 계정에 상관없이 같은 분기를 타도록 uid 도 일반 계정으로 고정한다(root 분기는 따로 가짜 루트로 시험)."""
+    OS 판정은 바꿔치기해 실행 기기와 무관하게 Ubuntu(홈) 분기를 타게 한다(다른 분기는 각 시험이 따로 바꿔치기)."""
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HOME', str(home))
-    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    monkeypatch.delenv('EDIE_CONFIG_ROOT', raising=False)
+    os_release = tmp_path / 'os-release-ubuntu'
+    os_release.write_text('NAME="Ubuntu"\n', encoding='utf-8')
+    monkeypatch.setattr(mod, '_OS_RELEASE_PATHS', (str(os_release),))
+    monkeypatch.setattr(mod, '_state_root_mounted', lambda: False)
+    monkeypatch.setattr(mod, '_unknown_os_warned', False)
     return home / '.config' / 'edie'
 
 
@@ -130,27 +138,94 @@ def test_robot_config_dir_home_empty(mod, monkeypatch, tmp_path):
     assert mod._vision_calib_file() == (str(d / 'pinhole_left_calib.yaml'), None)
 
 
-def test_robot_config_dir_root_uses_var_lib(mod, monkeypatch, tmp_path):
-    # root(edieOS) 분기 — 진짜 /var/lib/edie 대신 가짜 루트. 없으면 만든다.
+def _fake_mounted(mod, monkeypatch, tmp_path, name='edieOS', mounted=True):
     fake = tmp_path / 'var_lib_edie'
     monkeypatch.setattr(mod, '_SYSTEM_STATE_ROOT', str(fake))
-    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(mod, '_os_name', lambda paths=None: name)
+    monkeypatch.setattr(mod, '_state_root_mounted', lambda: mounted)
+    return fake
+
+
+def test_robot_config_dir_env_wins_over_os(mod, monkeypatch, tmp_path):
+    _fake_mounted(mod, monkeypatch, tmp_path, 'edieOS', True)
+    config = tmp_path / 'edie_state' / 'config'
+    monkeypatch.setenv('EDIE_CONFIG_ROOT', str(config))
+    assert mod._robot_config_dir() == str(config)
+
+
+def test_robot_config_dir_env_relative_raises(mod, monkeypatch):
+    monkeypatch.setenv('EDIE_CONFIG_ROOT', 'rel/config')
+    with pytest.raises(ValueError, match='must be an absolute path'):
+        mod._robot_config_dir()
+
+
+def test_robot_config_dir_edieos_mounted_uses_var_lib(mod, monkeypatch, tmp_path):
+    fake = _fake_mounted(mod, monkeypatch, tmp_path, 'edieOS', True)
     assert mod._robot_config_dir() == str(fake / 'config')
-    assert fake.is_dir()
+    path, looked = mod._robot_config_file('vins', 'extrinsic.yaml')
+    assert path is None and looked == str(fake / 'config' / 'vins' / 'extrinsic.yaml')
+    assert (fake / 'config' / 'vins').is_dir()
 
 
-def test_robot_config_dir_root_unwritable_falls_back_to_home(mod, monkeypatch, tmp_path, robot_home):
-    if os.getuid() == 0:
-        pytest.skip('root 는 권한 없는 폴더도 쓸 수 있어 이 분기를 만들 수 없다')
-    fake = tmp_path / 'ro'
-    fake.mkdir()
-    fake.chmod(0o500)
-    try:
-        monkeypatch.setattr(mod, '_SYSTEM_STATE_ROOT', str(fake))
-        monkeypatch.setattr(os, 'geteuid', lambda: 0)
-        assert mod._robot_config_dir() == str(robot_home)
-    finally:
-        fake.chmod(0o700)
+def test_robot_config_dir_edieos_unmounted_returns_empty(mod, monkeypatch, tmp_path):
+    fake = _fake_mounted(mod, monkeypatch, tmp_path, 'edieOS', False)
+    assert mod._robot_config_dir() == ''
+    path, looked = mod._robot_config_file('vins', 'extrinsic.yaml')
+    assert path is None and looked == '(no robot config dir: /var/lib/edie not mounted)'
+    assert not fake.exists()
+
+
+def test_robot_config_dir_ubuntu_uses_home(mod, monkeypatch, tmp_path, robot_home):
+    assert mod._robot_config_dir() == str(robot_home)
+
+
+def test_robot_config_dir_unknown_os_warns_once(mod, monkeypatch, tmp_path, robot_home):
+    rec = _RecLog()
+    monkeypatch.setattr(mod.launch_logging, 'get_logger', lambda name: rec)
+    monkeypatch.setattr(mod, '_os_name', lambda paths=None: 'Yocto')
+    monkeypatch.setattr(mod, '_unknown_os_warned', False)
+    assert mod._robot_config_dir() == str(robot_home)
+    assert mod._robot_config_dir() == str(robot_home)
+    assert len(rec.warnings) == 1
+    assert "unknown os-release NAME 'Yocto'" in rec.warnings[0]
+
+
+def test_robot_config_dir_home_empty_reason(mod, monkeypatch):
+    monkeypatch.setenv('HOME', '')
+    assert mod._robot_config_dir() == ''
+    assert mod._robot_config_file('camera', 'x.yaml') == (None, '(no robot config dir: HOME empty)')
+
+
+class _RecLog:
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, m):
+        self.warnings.append(m)
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('NAME="edieOS"\n', 'edieOS'),
+    ("NAME='Ubuntu'\n", 'Ubuntu'),
+    ('NAME="edieOS"\r\n', 'edieOS'),
+    ('NAME=edieOS\n', 'edieOS'),
+    ('PRETTY_NAME="edieOS 1.0"\n', ''),
+    ('NAME="Ubuntu"\nPRETTY_NAME="Ubuntu 22.04"\n', 'Ubuntu'),
+])
+def test_os_name_parses_tmp_files(mod, tmp_path, text, expected):
+    p = tmp_path / 'os-release'
+    p.write_bytes(text.encode('utf-8'))
+    assert mod._os_name(paths=(str(p),)) == expected
+
+
+def test_os_name_first_missing_falls_back_to_second(mod, tmp_path):
+    p2 = tmp_path / 'os-release2'
+    p2.write_text('NAME="edieOS"\n', encoding='utf-8')
+    assert mod._os_name(paths=(str(tmp_path / 'missing'), str(p2))) == 'edieOS'
+
+
+def test_os_name_both_missing_returns_empty(mod, tmp_path):
+    assert mod._os_name(paths=(str(tmp_path / 'a'), str(tmp_path / 'b'))) == ''
 
 
 def test_robot_config_file_folder_create_failure_is_ignored(mod, monkeypatch, tmp_path):
@@ -162,13 +237,75 @@ def test_robot_config_file_folder_create_failure_is_ignored(mod, monkeypatch, tm
     assert path is None and looked.endswith(os.path.join('camera', 'a.yaml'))
 
 
-def test_helpers_match_spec_copy(mod):
-    # 규칙서(SPEC.md) 사본과 같은 모양 — 다른 저장소 사본과 어긋나지 않게 글자 그대로 둔다.
+# ---- 규칙서 SPEC_v2 v2.3 Python(launch) 사본과 글자 그대로 같은지 ----
+_SPEC_FN_SOURCES = {
+    '_os_name': r'''def _os_name(paths=None):
+    """os-release 의 NAME — 셸로 실행하지 않고 줄 단위로 읽는다(edie_hardware storage::OsName 과 같은 규칙)."""
+    for path in (paths or _OS_RELEASE_PATHS):
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    if not line.startswith('NAME='):
+                        continue
+                    name = line[5:].rstrip('\n').rstrip('\r')
+                    if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "'"):
+                        name = name[1:-1]
+                    return name
+            return ''
+        except FileNotFoundError:
+            continue          # 없을 때만 다음 파일로(os-release(5))
+        except OSError:
+            return ''         # 있는데 못 읽으면 모르는 OS 로
+    return ''
+''',
+    '_state_root_mounted': r'''def _state_root_mounted():
+    """저장 칩이 붙었나 — 빈 마운트 자리(루트 파일시스템)에 쓰지 않게."""
+    return os.path.ismount(_SYSTEM_STATE_ROOT)
+''',
+    '_robot_config_dir': r'''def _robot_config_dir():
+    """로봇별 설정 폴더 — edie_vision state_path.hpp 와 같은 규칙(EDIE_CONFIG_ROOT → edieOS+마운트 → /var/lib/edie/config, Ubuntu·그 밖 → ~/.config/edie)."""
+    global _unknown_os_warned
+    explicit = os.environ.get('EDIE_CONFIG_ROOT', '')
+    if explicit:
+        if not os.path.isabs(explicit):
+            raise ValueError('EDIE_CONFIG_ROOT must be an absolute path')
+        return explicit
+    name = _os_name()
+    if name == 'edieOS':
+        return os.path.join(_SYSTEM_STATE_ROOT, 'config') if _state_root_mounted() else ''
+    if name != 'Ubuntu' and not _unknown_os_warned:
+        _unknown_os_warned = True
+        launch_logging.get_logger('edie_state_dir').warning(
+            f"unknown os-release NAME '{name}' - using home dirs")
+    home = os.environ.get('HOME', '')
+    return os.path.join(home, '.config', 'edie') if home else ''
+''',
+    '_robot_config_file': r'''def _robot_config_file(sub, name):
+    """로봇 설정 폴더/<sub>/<name 의 파일 이름>. 폴더가 없으면 만든다. 파일이 있으면 경로, 없으면 (None, 찾아본 경로)."""
+    base = _robot_config_dir()
+    if not base:
+        why = '/var/lib/edie not mounted' if _os_name() == 'edieOS' else 'HOME empty'   # EDIE_CONFIG_ROOT 가 있으면 여기 안 옴
+        return None, f'(no robot config dir: {why})'
+    folder = os.path.join(base, sub)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass
+    path = os.path.join(folder, os.path.basename(name))
+    return (path, path) if os.path.isfile(path) else (None, path)
+''',
+}
+
+
+def test_helpers_match_spec_copy(mod, monkeypatch):
+    # 규칙서(SPEC_v2 v2.3) 사본과 같은 모양 — 다른 저장소 사본과 어긋나지 않게 글자 그대로 둔다.
     import inspect
-    src = inspect.getsource(mod._robot_config_dir) + inspect.getsource(mod._robot_config_file)
-    assert "os.path.join(home, '.config', 'edie') if home else ''" in src
-    assert "return (path, path) if os.path.isfile(path) else (None, path)" in src
+    monkeypatch.undo()  # autouse 가 바꿔치기한 상수를 원래 값으로 돌려 놓는다
     assert mod._SYSTEM_STATE_ROOT == '/var/lib/edie'
+    assert mod._OS_RELEASE_PATHS == ('/etc/os-release', '/usr/lib/os-release')
+    assert mod._unknown_os_warned is False
+    for name, expected in _SPEC_FN_SOURCES.items():
+        assert inspect.getsource(getattr(mod, name)) == expected, name
 
 
 def _make_robot_extrinsic(robot_dir):

@@ -55,12 +55,14 @@ ros2 launch vins_estimator gate1_klt.launch.py bag:=/path/to/rosbag2_dir rate:=1
 
 `/opt/edie/current` 는 이미지 업데이트 때 통째로 바뀐다. 그래서 로봇마다 다른 캘리브는 업데이트에도 남는 **로봇 설정 폴더**에 둔다.
 
-| 실행 계정 | 로봇 설정 폴더 |
+| 조건 | 로봇 설정 폴더 |
 |---|---|
-| root(edieOS) 이고 `/var/lib/edie` 를 만들거나 쓸 수 있음 | `/var/lib/edie/config` |
-| 그 밖(Ubuntu edie 계정), 또는 root 인데 `/var/lib/edie` 를 못 씀 | `~/.config/edie` (HOME 이 비면 로봇 폴더 없음) |
+| 환경변수 `EDIE_CONFIG_ROOT` 가 있음 | 그 값(절대 경로만 — Yocto 이미지 runtime.sh 가 서비스에 넣는다) |
+| 없고, `/etc/os-release` NAME 이 `edieOS` 이고 `/var/lib/edie` 가 마운트 지점임 | `/var/lib/edie/config` |
+| 없고, `edieOS` 인데 `/var/lib/edie` 가 마운트 지점이 아님 | 없음(비움 — 홈으로 가지 않음) |
+| 그 밖(Ubuntu 등) | `~/.config/edie` (HOME 이 비면 로봇 폴더 없음) |
 
-환경변수로 이 뿌리를 바꾸는 길은 없다(edie_vision `state_path.hpp` 와 같은 규칙).
+실행 계정(root·uid)은 보지 않는다(edie_vision `state_path.hpp` 와 같은 규칙, 2026-12-17 사용자 결정 C).
 
 | 무엇 | 1순위 (로봇 설정 폴더) | 없을 때 (이미지 기본값) | VINS 파라미터 |
 |---|---|---|---|

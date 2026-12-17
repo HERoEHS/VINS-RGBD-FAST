@@ -12,7 +12,7 @@
 #   [SW1-1962] 카메라 fx·fy·cx·cy 는 VINS 가 시작할 때 edie_vision 캘리브(정류 P)에서 직접 읽는다 — 이 launch 는
 #   그 파일 경로(camera_calib_file)만 넘긴다. 로봇별 캘리브를 바꾸면 재시작만으로 반영된다.
 #   끄려면 use_vision_calib:=false (vio_edie.yaml 값 그대로).
-#   [SW1-1959] 로봇별 캘리브는 로봇 설정 폴더(root → /var/lib/edie/config, 그 밖 → ~/.config/edie)에서 먼저 찾는다:
+#   [SW1-1959] 로봇별 캘리브는 로봇 설정 폴더(EDIE_CONFIG_ROOT → edieOS+마운트면 /var/lib/edie/config → 그 밖 ~/.config/edie)에서 먼저 찾는다:
 #   camera/<calibration_file>(카메라 내부 값), vins/extrinsic.yaml(카메라–IMU 외부값 → extrinsic_file).
 #   없으면 이미지 기본값 + ERROR 로그. 외부값 덮어쓰기를 끄려면 use_robot_extrinsic:=false.
 import os
@@ -62,20 +62,54 @@ def _vins_root_of(config_path):
 
 
 # ---- [SW1-1959] 로봇 설정 폴더 — 이미지 업데이트(/opt/edie/current 교체)에도 남는 로봇별 캘리브 자리 ----
-# 공통 규칙서: bag/analysis/robot_calib_config_20261018/SPEC.md. 아래 두 함수는 edie_vision·edie_localization·
-# edie9 launch 사본과 같은 모양이다 — 바꿀 때 같이 고친다. 환경변수로 뿌리를 바꾸는 길은 일부러 없다.
+# 공통 규칙서: bag/analysis/robot_calib_config_20261018/SPEC_v2_20261217.md. 아래 두 함수는 edie_vision·edie_localization·
+# edie9 launch 사본과 같은 모양이다 — 바꿀 때 같이 고친다.
+# 판단: EDIE_CONFIG_ROOT → os-release edieOS+마운트 → 홈. 실행 계정(uid)은 보지 않는다 (12-17 사용자 결정 C). 세 파일 같은 모양 — 규칙서 SPEC_v2 v2.3.
 _SYSTEM_STATE_ROOT = '/var/lib/edie'
+_OS_RELEASE_PATHS = ('/etc/os-release', '/usr/lib/os-release')
+_unknown_os_warned = False
+
+
+def _os_name(paths=None):
+    """os-release 의 NAME — 셸로 실행하지 않고 줄 단위로 읽는다(edie_hardware storage::OsName 과 같은 규칙)."""
+    for path in (paths or _OS_RELEASE_PATHS):
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    if not line.startswith('NAME='):
+                        continue
+                    name = line[5:].rstrip('\n').rstrip('\r')
+                    if len(name) >= 2 and name[0] == name[-1] and name[0] in ('"', "'"):
+                        name = name[1:-1]
+                    return name
+            return ''
+        except FileNotFoundError:
+            continue          # 없을 때만 다음 파일로(os-release(5))
+        except OSError:
+            return ''         # 있는데 못 읽으면 모르는 OS 로
+    return ''
+
+
+def _state_root_mounted():
+    """저장 칩이 붙었나 — 빈 마운트 자리(루트 파일시스템)에 쓰지 않게."""
+    return os.path.ismount(_SYSTEM_STATE_ROOT)
 
 
 def _robot_config_dir():
-    """로봇별 설정 폴더 — edie_vision state_path.hpp 와 같은 uid 규칙(root → /var/lib/edie/config, 그 밖 → ~/.config/edie)."""
-    if os.geteuid() == 0:
-        try:
-            os.makedirs(_SYSTEM_STATE_ROOT, exist_ok=True)
-        except OSError:
-            pass
-        if os.path.isdir(_SYSTEM_STATE_ROOT) and os.access(_SYSTEM_STATE_ROOT, os.W_OK):
-            return os.path.join(_SYSTEM_STATE_ROOT, 'config')
+    """로봇별 설정 폴더 — edie_vision state_path.hpp 와 같은 규칙(EDIE_CONFIG_ROOT → edieOS+마운트 → /var/lib/edie/config, Ubuntu·그 밖 → ~/.config/edie)."""
+    global _unknown_os_warned
+    explicit = os.environ.get('EDIE_CONFIG_ROOT', '')
+    if explicit:
+        if not os.path.isabs(explicit):
+            raise ValueError('EDIE_CONFIG_ROOT must be an absolute path')
+        return explicit
+    name = _os_name()
+    if name == 'edieOS':
+        return os.path.join(_SYSTEM_STATE_ROOT, 'config') if _state_root_mounted() else ''
+    if name != 'Ubuntu' and not _unknown_os_warned:
+        _unknown_os_warned = True
+        launch_logging.get_logger('edie_state_dir').warning(
+            f"unknown os-release NAME '{name}' - using home dirs")
     home = os.environ.get('HOME', '')
     return os.path.join(home, '.config', 'edie') if home else ''
 
@@ -84,7 +118,8 @@ def _robot_config_file(sub, name):
     """로봇 설정 폴더/<sub>/<name 의 파일 이름>. 폴더가 없으면 만든다. 파일이 있으면 경로, 없으면 (None, 찾아본 경로)."""
     base = _robot_config_dir()
     if not base:
-        return None, '(no robot config dir: HOME empty)'
+        why = '/var/lib/edie not mounted' if _os_name() == 'edieOS' else 'HOME empty'   # EDIE_CONFIG_ROOT 가 있으면 여기 안 옴
+        return None, f'(no robot config dir: {why})'
     folder = os.path.join(base, sub)
     try:
         os.makedirs(folder, exist_ok=True)

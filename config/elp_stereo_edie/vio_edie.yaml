@@ -64,7 +64,7 @@ image_height: 480
 
 # [SW1-1962·SW1-1959] 아래 distortion_parameters·projection_parameters 는 맨 마지막 예비값이다(옛 카메라 로봇 한 대의 값).
 #   edie_vslam.launch.py 로 띄우면 VINS 는 카메라 보정 파일의 projection_matrix(편 영상의 fx·fy·cx·cy, 왜곡 0)를 직접 읽는다.
-#   읽는 순서: ① 로봇 설정 폴더 camera/pinhole_left_calib.yaml (root → /var/lib/edie/config, 그 밖 → ~/.config/edie)
+#   읽는 순서: ① 로봇 설정 폴더 camera/pinhole_left_calib.yaml (EDIE_CONFIG_ROOT → edieOS+마운트면 /var/lib/edie/config, 그 밖 → ~/.config/edie)
 #             ② edie_vision 패키지에 든 같은 이름의 기본 파일(ERROR 한 번)  ③ 둘 다 못 읽을 때만 아래 숫자.
 #   보정 파일 해상도가 위 image_width·image_height 와 다르면 그 파일은 쓰지 않는다.
 #   실제로 어느 값이 쓰였는지는 시작 로그의 "robot calib" 줄로 확인한다. 로봇 값을 여기에 적지 않는다.
@@ -84,7 +84,7 @@ projection_parameters:
 # R_imu_cam = R_cam_imu^T  (Kalibr T_cam_imu 상단 3x3 전치)
 # t_imu_cam = -R_imu_cam * t_cam_imu
 # [SW1-1959] 아래 extrinsicRotation·extrinsicTranslation(·td)는 이미지 기본값이다. 로봇마다 다른 값은
-#   <로봇 설정 폴더>/vins/extrinsic.yaml(root → /var/lib/edie/config, 그 밖 → ~/.config/edie)에 있으면 VINS 가 그 값을 대신 쓴다
+#   <로봇 설정 폴더>/vins/extrinsic.yaml(EDIE_CONFIG_ROOT → edieOS+마운트면 /var/lib/edie/config, 그 밖 → ~/.config/edie)에 있으면 VINS 가 그 값을 대신 쓴다
 #   (메모리에서만 — 이 파일도 그 파일도 디스크에서는 안 바뀐다, edie_vslam.launch.py).
 # [SW1-1966, 2026-11-13] 기본값 = URDF 설계값(edie_description: 광축이 수평 위 35° 로 들림, 좌우·기울기 0).
 #   어느 로봇에서 잰 값이 아니다 — 모든 로봇 공통 출발값이고, 로봇에서 잰 값(Kalibr 등)은 위 로봇 설정 폴더 파일에만 둔다.
