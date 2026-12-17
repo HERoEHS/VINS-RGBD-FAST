@@ -523,6 +523,7 @@ warmup_gate_budget_samples: 3000
 #   rest_pause_buffer_keep_s: 쉬는 동안 IMU·바퀴 버퍼에 남길 최근 시간 [s] (깸 지연+여유).
 #   rest_pause_lift_topic: 들림 상태 토픽(std_msgs/String JSON 1 Hz — "state"=<GROUNDED|LIFTED|SETTLING>).
 #   rest_pause_lift_stale_s: 들림 신호가 이보다 오래되면 끊김으로 보고 엄격 시계를 더 미루지 않는다 [s].
+#   rest_pause_lift_hold_max_s: 신선한 들림 보류 상한(깬 뒤 경과) [s] — 넘으면 들림을 무시한다(도킹 lifted_max_sec 와 같은 60 s).
 #   rest_pause_init_imu_still: 1 이면 쉬기에서 깬 세션의 초기화 문지기에 IMU 정지 조건을 더한다.
 #   rest_pause_init_wait_max_s: 그 엄격 모드를 유지할 최대 시간 [s] — 넘으면 원래 규칙(무한 대기 방지).
 #   rest_pause_imu_still_*: 정지 창 판정 문턱 — scripts/eval/bias_separation.py 의 GYR_MAX 0.05·ACC_STD 0.15 와 같은 값.
@@ -535,6 +536,7 @@ rest_pause_seed_max_age_s: 60.0
 rest_pause_buffer_keep_s: 10.0
 rest_pause_lift_topic: "/edie/localization/lift"
 rest_pause_lift_stale_s: 3.0
+rest_pause_lift_hold_max_s: 60.0
 rest_pause_init_imu_still: 1
 rest_pause_init_wait_max_s: 10.0
 rest_pause_imu_still_window_s: 0.5

@@ -236,8 +236,26 @@ inline bool LiftJsonSpace(char c)
 }
 
 // 들림 토픽 JSON 에서 "state" 따옴표 값을 읽는다. 못 찾거나 모르는 값이면 kUnknown. 예외 없음.
+// [SW1-2304] 최상위 "judging" 이 false 면 판정을 믿지 않는다(도킹 lift_consumer 와 같은 fail-open).
+//   키가 없는 옛 T3 는 지금처럼 state 만 읽는다.
 inline LiftInfo LiftInfoFromJson(const std::string &s)
 {
+    const std::string jkey = "\"judging\"";
+    const std::size_t jp   = s.find(jkey);
+    if (jp != std::string::npos)
+    {
+        std::size_t q = jp + jkey.size();
+        while (q < s.size() && LiftJsonSpace(s[q]))
+            ++q;
+        if (q < s.size() && s[q] == ':')
+        {
+            ++q;
+            while (q < s.size() && LiftJsonSpace(s[q]))
+                ++q;
+            if (s.compare(q, 5, "false") == 0)
+                return LiftInfo::kUnknown;
+        }
+    }
     const std::string key = "\"state\"";
     std::size_t       p   = s.find(key);
     if (p == std::string::npos)
@@ -273,6 +291,25 @@ inline bool LiftHoldsStrict(LiftInfo info, bool has_recv, double age_s, double s
     if (!has_recv || !(age_s <= stale_s))
         return false;
     return info == LiftInfo::kLifted || info == LiftInfo::kSettling;
+}
+
+// ── ⑤-b 엄격 문지기 입력 판정 ─────────────────────────────────────────────────
+// 신선한 들림 동안은 READY·FALLBACK 둘 다 보류한다(게이트에 imu_still=false 를 넘기고 시계도 미룬다).
+// 깬 뒤 hold_max_s 를 넘긴 신선한 들림은 무시한다(T3 가 LIFTED 에 굳어도 무한 대기 방지).
+struct StrictGateInput
+{
+    bool lift_hold;
+    bool restart_clock;
+    bool imu_still_for_gate;
+    bool cap_reached;
+};
+
+inline StrictGateInput DecideStrictGateInput(bool strict_active, bool lift_fresh, double since_wake_s,
+                                             double hold_max_s, bool imu_still)
+{
+    const bool cap_reached = strict_active && lift_fresh && (since_wake_s > hold_max_s);
+    const bool lift_hold   = strict_active && lift_fresh && !cap_reached;
+    return StrictGateInput{lift_hold, lift_hold, imu_still && !lift_hold, cap_reached};
 }
 
 // ── ⑥ 프레임 처리 판정 ───────────────────────────────────────────────────────

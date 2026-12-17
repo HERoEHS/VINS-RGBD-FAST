@@ -306,6 +306,84 @@ TEST(WarmupInitGate, StrictOffMatchesLegacyTwoArgRandomized)
     EXPECT_GT(legacy.totalSamples(), 0);
 }
 
+// ⑭ 엄격 + 매 표본 시계 다시 시작 + imu_still=false 로 예산(3000) 넘김 → 여전히 WAIT·FALLBACK 아님
+TEST(WarmupInitGate, StrictLiftHoldPastBudgetStaysWait)
+{
+    Gate g;
+    Params p;
+    p.still_samples  = 10;
+    p.imu_samples    = 20;
+    p.moving_samples = 15;
+    p.budget_samples = 3000;
+    g.setParams(p);
+    g.setStrict(true, 0.0, 10.0);
+    double t = 0.0;
+    for (int i = 0; i < 4200; ++i)  // 0.0026 s 간격 약 10.9 s — wait_max 와 예산 모두 넘김
+    {
+        t = 0.0026 * i;
+        g.restartStrictClock(t);
+        g.onSample(true, true, false, t);
+    }
+    EXPECT_GT(g.totalSamples(), 3000);
+    EXPECT_GT(t, 10.0);
+    EXPECT_TRUE(g.strictActive());
+    EXPECT_FALSE(g.fellBack());
+    EXPECT_EQ(g.verdict(), Verdict::WAIT);
+}
+
+// ⑮ 들림 끝(시계 다시 시작 멈춤·imu_still=true 정지 표본) 뒤 READY
+TEST(WarmupInitGate, StrictLiftEndThenStillReachesReady)
+{
+    Gate g;
+    Params p;
+    p.still_samples  = 10;
+    p.imu_samples    = 20;
+    p.moving_samples = 15;
+    p.budget_samples = 3000;
+    g.setParams(p);
+    g.setStrict(true, 0.0, 10.0);
+    double t = 0.0;
+    for (int i = 0; i < 250; ++i)  // 0.05 s 간격 12.5 s — wait_max 넘지만 매 표본 시계 다시 시작
+    {
+        t = 0.05 * i;
+        g.restartStrictClock(t);
+        g.onSample(true, true, false, t);
+    }
+    ASSERT_EQ(g.verdict(), Verdict::WAIT);
+    ASSERT_TRUE(g.strictActive());
+    for (int i = 0; i < 30; ++i)  // 들림 끝: 시계 다시 시작 없이 imu_still=true 정지 표본
+    {
+        t += 0.0026;
+        g.onSample(true, true, true, t);
+    }
+    EXPECT_EQ(g.verdict(), Verdict::READY);
+    EXPECT_FALSE(g.fellBack());
+}
+
+// ⑯ 들림 끝 뒤 imu_still=false 가 wait_max 넘게 이어지면 원래 규칙(FALLBACK 허용)
+TEST(WarmupInitGate, StrictLiftEndThenNotStillReleasesToFallback)
+{
+    Gate g;
+    g.setParams(testParams());  // budget_samples=200
+    g.setStrict(true, 0.0, 10.0);
+    double t = 0.0;
+    for (int i = 0; i < 250; ++i)  // 예산 200 을 넘겨도 들림 보류 중에는 WAIT
+    {
+        t = 0.01 * i;
+        g.restartStrictClock(t);
+        g.onSample(true, true, false, t);
+    }
+    ASSERT_GT(g.totalSamples(), 200);
+    ASSERT_TRUE(g.strictActive());
+    ASSERT_EQ(g.verdict(), Verdict::WAIT);
+    ASSERT_FALSE(g.fellBack());
+    // 들림 끝: 시계 다시 시작을 멈추고 imu_still=false 가 wait_max(10 s) 를 넘으면 엄격 해제
+    g.onSample(true, true, false, t + 10.01);
+    EXPECT_FALSE(g.strictActive());
+    EXPECT_EQ(g.verdict(), Verdict::FALLBACK);
+    EXPECT_TRUE(g.fellBack());
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);

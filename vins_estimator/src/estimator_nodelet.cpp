@@ -542,6 +542,8 @@ private:
                         // 멈춘 순간 걸린 IMU 간극 재시작 요청이 남아 있으면 깸 프레임이 first_image 블록으로 빠져
                         //   끊김 길(clearState)을 건너뛰고, 쉬는 동안 남긴 10 s IMU 로 첫 자세를 잡는다.
                         tracker_reset_request_.store(false);
+                        // 쉬는 동안 IMU·바퀴 간극으로 선 reset_request_ 를 지운다 — 깸이 곧 끊김 재시작(clearState·바퀴 rebase)을 타므로 두 번 재시작하지 않게.
+                        estimator.reset_request_.store(false);
                         first_image_flag = false;
                         // 멈춘 지 1 s 안에 깨도(영상 간격 < 1 s) 끊김 검사 재시작 길을 반드시 타게 한다 — 트래커 리셋·바퀴
                         //   rebase·last_imu_t 정리를 빠뜨리지 않으려고(멈출 때 clearState 는 이미 됨, 시드 재캡처는 INITIAL 이라 없음).

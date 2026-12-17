@@ -388,18 +388,31 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
     // [SW1-2304] 쉬기에서 깬 세션 문지기 엄격 모드 — 트래커가 세운 요청을 여기(백엔드 스레드)서 소비.
     //   스위치가 꺼져 있으면 원자 exchange 조차 하지 않아 기존 동작과 같다.
     if (REST_PAUSE_ENABLE && rest_strict_request_.exchange(false))
-        warmup_gate_.setStrict(true, rest_strict_now_.load(), REST_PAUSE_INIT_WAIT_MAX_S);
-    // [SW1-2304] 들려 있으면 엄격 대기 시계를 미룬다 — 손에 든 채 초기화되지 않게(설계 §2.5).
-    //   정보가 없거나 끊기면 지금처럼 깬 뒤 wait_max 로 풀린다.
-    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL && warmup_gate_.strictActive())
     {
-        const rest_pause::LiftInfo info = static_cast<rest_pause::LiftInfo>(lift_info_.load());
-        const int64_t              recv_ns  = lift_recv_ns_.load();
-        const bool                 has_recv = recv_ns > 0;
-        const double               age_s =
-            has_recv ? steadyNowS() - static_cast<double>(recv_ns) * 1e-9 : 1.0e9;
-        if (rest_pause::LiftHoldsStrict(info, has_recv, age_s, REST_PAUSE_LIFT_STALE_S))
-            warmup_gate_.restartStrictClock(cur_imu_t_);
+        warmup_gate_.setStrict(true, rest_strict_now_.load(), REST_PAUSE_INIT_WAIT_MAX_S);
+        rest_lift_hold_prev_ = false;
+        rest_lift_cap_prev_  = false;
+        if (REST_PAUSE_INIT_IMU_STILL)
+        {
+            const rest_pause::LiftInfo info =
+                static_cast<rest_pause::LiftInfo>(lift_info_.load());
+            const int64_t recv_ns  = lift_recv_ns_.load();
+            const bool    has_recv = recv_ns > 0;
+            const double age_s =
+                has_recv ? steadyNowS() - static_cast<double>(recv_ns) * 1e-9 : 0.0;
+            const char *state = nullptr;
+            if (info == rest_pause::LiftInfo::kGrounded)
+                state = "GROUNDED";
+            else if (info == rest_pause::LiftInfo::kLifted)
+                state = "LIFTED";
+            else if (info == rest_pause::LiftInfo::kSettling)
+                state = "SETTLING";
+            if (has_recv && state != nullptr)
+                RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 엄격 초기화 시작 들림=%s 나이 %.1f s",
+                            state, age_s);
+            else
+                RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 엄격 초기화 시작 들림=없음");
+        }
     }
     bool imu_still = true;
     // [SW1-2304] 정지 창은 해가 아직 안 선 동안에만 채운다 — 해가 서 있는 동안 표본마다 계산하지 않게.
@@ -410,6 +423,43 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
                               angular_velocity.y(), angular_velocity.z());
         imu_still = imu_still_window_.still();
     }
+    // [SW1-2304] 신선한 들림 동안 READY·FALLBACK 둘 다 보류(설계 §2.5).
+    //   정보가 없거나 끊기면 지금처럼 깬 뒤 wait_max 로 풀린다. 상한을 넘긴 들림은 무시한다.
+    const bool strict_active_before = warmup_gate_.strictActive();
+    if (REST_PAUSE_ENABLE && REST_PAUSE_INIT_IMU_STILL)
+    {
+        bool lift_fresh = false;
+        if (strict_active_before)
+        {
+            const rest_pause::LiftInfo info =
+                static_cast<rest_pause::LiftInfo>(lift_info_.load());
+            const int64_t recv_ns  = lift_recv_ns_.load();
+            const bool    has_recv = recv_ns > 0;
+            const double  age_s =
+                has_recv ? steadyNowS() - static_cast<double>(recv_ns) * 1e-9 : 1.0e9;
+            lift_fresh =
+                rest_pause::LiftHoldsStrict(info, has_recv, age_s, REST_PAUSE_LIFT_STALE_S);
+        }
+        const double since_wake_s = cur_imu_t_ - rest_wake_t_.load();
+        const rest_pause::StrictGateInput sg = rest_pause::DecideStrictGateInput(
+            strict_active_before, lift_fresh, since_wake_s, REST_PAUSE_LIFT_HOLD_MAX_S, imu_still);
+        if (sg.restart_clock)
+            warmup_gate_.restartStrictClock(cur_imu_t_);
+        if (strict_active_before)
+        {
+            if (!rest_lift_hold_prev_ && sg.lift_hold)
+                RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 들림 보류 시작 (깬 뒤 %.1f s)",
+                            since_wake_s);
+            else if (rest_lift_hold_prev_ && !sg.lift_hold)
+                RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 들림 보류 끝 (깬 뒤 %.1f s)", since_wake_s);
+            if (!rest_lift_cap_prev_ && sg.cap_reached)
+                RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 들림 보류 상한 %.0f s — 들림 무시",
+                            REST_PAUSE_LIFT_HOLD_MAX_S);
+        }
+        rest_lift_hold_prev_ = sg.lift_hold;
+        rest_lift_cap_prev_  = sg.cap_reached;
+        imu_still            = sg.imu_still_for_gate;
+    }
 
     // [SW1-1866] 워밍업 게이트 표본 공급 — IMU 표본 1개당 1회(게이트 계약).
     //   입력은 기존 판정 재사용(R4): 휠 정지 atomic + 다리 이벤트 게이트 활성 여부.
@@ -418,6 +468,12 @@ void Estimator::processIMU(double dt, const Vector3d &linear_acceleration,
     //   [SW1-2304] 엄격 모드가 꺼져 있으면 imu_still·cur_imu_t_ 는 게이트가 무시한다.
     warmup_gate_.onSample(wheelSpeedAt(cur_imu_t_, frame_time_wheel::kBitGate) < bgz_lock::kStillWheelMax,
                           !leg_gate_active_now_.load(), imu_still, cur_imu_t_);
+    if (strict_active_before && !warmup_gate_.strictActive())
+    {
+        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"), "[REST-PAUSE] 엄격 초기화 끝 까닭=대기 끝");
+        rest_lift_hold_prev_ = false;
+        rest_lift_cap_prev_  = false;
+    }
 
     if (USE_BGZ_LOCK && solver_flag == SolverFlag::NON_LINEAR)
     {
@@ -713,6 +769,13 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                 if (result)
                 {
                     solver_flag = NON_LINEAR;
+                    if (REST_PAUSE_ENABLE && warmup_gate_.strictActive())
+                    {
+                        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"),
+                                    "[REST-PAUSE] 엄격 초기화 끝 까닭=해 섬");
+                        rest_lift_hold_prev_ = false;
+                        rest_lift_cap_prev_  = false;
+                    }
                     warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                     logInitEndDiag("depth");  // [SW1-2155 후속] 기록만(동작 무변경)
@@ -774,6 +837,13 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                         optimization();
                         updateLatestStates();
                         solver_flag = NON_LINEAR;
+                        if (REST_PAUSE_ENABLE && warmup_gate_.strictActive())
+                        {
+                            RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"),
+                                        "[REST-PAUSE] 엄격 초기화 끝 까닭=해 섬");
+                            rest_lift_hold_prev_ = false;
+                            rest_lift_cap_prev_  = false;
+                        }
                         warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                         finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                         logInitEndDiag("static");  // [SW1-2155 후속] 기록만(동작 무변경)
@@ -795,6 +865,13 @@ void Estimator::processImage(map<int, Eigen::Matrix<double, 7, 1>> &image,
                     optimization();
                     updateLatestStates();
                     solver_flag = NON_LINEAR;
+                    if (REST_PAUSE_ENABLE && warmup_gate_.strictActive())
+                    {
+                        RCLCPP_INFO(rclcpp::get_logger("vins_rest_pause"),
+                                    "[REST-PAUSE] 엄격 초기화 끝 까닭=해 섬");
+                        rest_lift_hold_prev_ = false;
+                        rest_lift_cap_prev_  = false;
+                    }
                     warmup_gate_.setStrict(false, 0.0, 0.0);  // [SW1-2304] 해가 서면 엄격 모드 끔
                     finalizeRebootSeed();  // [reboot-pose-seed] 재init 완료 — T_seed 확정(시드 없으면 no-op)
                     logInitEndDiag("noimu");  // [SW1-2155 후속] 기록만(동작 무변경)

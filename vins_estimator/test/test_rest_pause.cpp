@@ -208,9 +208,16 @@ TEST(ImuStillWindow, RotatingNotStill)
 TEST(ImuStillWindow, TooFewSamplesNotStillEvenIfWindowCovered)
 {
     ImuStillWindow w;  // min_samples 기본 20
-    addImu(w, 0.0, 9.8, 0.0);
-    addImu(w, 0.5, 9.8, 0.0);  // 경계 표본 2개로 창(0.5 s)을 덮어도 표본이 모자라 거짓
+    // 0.05 s 간격 0~0.5 s 표본 11개 — 공백 비우기(0.1 s)가 안 일어나고 창(0.5 s)을 덮지만 표본이 모자라 거짓
+    for (int i = 0; i <= 10; ++i)
+        addImu(w, 0.05 * i, 9.8, 0.0);
+    EXPECT_EQ(w.size(), 11u);
     EXPECT_FALSE(w.still());
+    // min_samples 를 11 이하로 낮추면 같은 표본으로 참
+    ImuStillWindow::Params p;
+    p.min_samples = 11;
+    w.setParams(p);
+    EXPECT_TRUE(w.still());
 }
 
 // ── ⑤ 들림 정보 ─────────────────────────────────────────────────────────────
@@ -234,6 +241,24 @@ TEST(LiftInfoJson, MissingKeyOrBrokenTextIsUnknown)
     EXPECT_EQ(rest_pause::LiftInfoFromJson(""), LiftInfo::kUnknown);
 }
 
+TEST(LiftInfoJson, JudgingFalseIsUnknownJudgingTrueKeepsState)
+{
+    EXPECT_EQ(rest_pause::LiftInfoFromJson(
+                  "{\"state\":\"LIFTED\",\"judging\":false}"),
+              LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson(
+                  "{ \"judging\" : false , \"state\" : \"SETTLING\" }"),
+              LiftInfo::kUnknown);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson(
+                  "{\"state\":\"LIFTED\",\"judging\":true}"),
+              LiftInfo::kLifted);
+    EXPECT_EQ(rest_pause::LiftInfoFromJson(
+                  "{\"judging\": true,\"state\":\"GROUNDED\"}"),
+              LiftInfo::kGrounded);
+    // judging 키가 없으면 지금처럼 state 를 읽는다
+    EXPECT_EQ(rest_pause::LiftInfoFromJson("{\"state\":\"LIFTED\"}"), LiftInfo::kLifted);
+}
+
 TEST(LiftHoldsStrict, OnlyFreshLiftedOrSettling)
 {
     EXPECT_TRUE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, true, 1.0, 3.0));
@@ -243,6 +268,59 @@ TEST(LiftHoldsStrict, OnlyFreshLiftedOrSettling)
     EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, true, 3.01, 3.0));
     EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kLifted, false, 0.0, 3.0));
     EXPECT_FALSE(rest_pause::LiftHoldsStrict(LiftInfo::kSettling, false, 1.0, 3.0));
+}
+
+// ── ⑤-b 엄격 문지기 입력 판정 ─────────────────────────────────────────────────
+TEST(DecideStrictGateInput, TruthTable)
+{
+    using rest_pause::DecideStrictGateInput;
+    using rest_pause::StrictGateInput;
+    // 엄격 꺼짐이면 아무것도 안 바뀜 — imu_still 그대로, 시계·보류 없음
+    StrictGateInput r = DecideStrictGateInput(false, true, 1.0, 60.0, true);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.restart_clock);
+    EXPECT_TRUE(r.imu_still_for_gate);
+    EXPECT_FALSE(r.cap_reached);
+    r = DecideStrictGateInput(false, true, 100.0, 60.0, false);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.restart_clock);
+    EXPECT_FALSE(r.imu_still_for_gate);
+    EXPECT_FALSE(r.cap_reached);
+
+    // 신선 들림이면 보류 — 시계 다시 시작, 게이트에는 imu_still=false
+    r = DecideStrictGateInput(true, true, 5.0, 60.0, true);
+    EXPECT_TRUE(r.lift_hold);
+    EXPECT_TRUE(r.restart_clock);
+    EXPECT_FALSE(r.imu_still_for_gate);
+    EXPECT_FALSE(r.cap_reached);
+
+    // 상한과 같으면 아직 보류(since > hold_max 만 상한)
+    r = DecideStrictGateInput(true, true, 60.0, 60.0, true);
+    EXPECT_TRUE(r.lift_hold);
+    EXPECT_TRUE(r.restart_clock);
+    EXPECT_FALSE(r.cap_reached);
+
+    // 상한 넘으면 보류 풀림 — imu_still 그대로 통과
+    r = DecideStrictGateInput(true, true, 60.01, 60.0, true);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.restart_clock);
+    EXPECT_TRUE(r.imu_still_for_gate);
+    EXPECT_TRUE(r.cap_reached);
+    r = DecideStrictGateInput(true, true, 61.0, 60.0, false);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.restart_clock);
+    EXPECT_FALSE(r.imu_still_for_gate);
+    EXPECT_TRUE(r.cap_reached);
+
+    // 들림이 아니거나 오래되면 보류 없음, imu_still 그대로
+    r = DecideStrictGateInput(true, false, 5.0, 60.0, true);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.restart_clock);
+    EXPECT_TRUE(r.imu_still_for_gate);
+    EXPECT_FALSE(r.cap_reached);
+    r = DecideStrictGateInput(true, false, 5.0, 60.0, false);
+    EXPECT_FALSE(r.lift_hold);
+    EXPECT_FALSE(r.imu_still_for_gate);
 }
 
 // ── ⑥ 프레임 처리 판정 ───────────────────────────────────────────────────────
@@ -283,12 +361,6 @@ TEST(ShouldLogReject, ChangedReasonLogsImmediately)
     EXPECT_TRUE(rest_pause::ShouldLogReject("no_seed", "initial", 101.0, 100.0));
 }
 
-int main(int argc, char **argv)
-{
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
-}
-
 // [SW1-2304] 긴 공백 뒤 옛 경계 표본 + 새 표본 몇 개로 정지(참)가 나오면 안 된다
 TEST(ImuStillWindow, GapClearsWindowSoOldBoundaryDoesNotCover)
 {
@@ -303,5 +375,12 @@ TEST(ImuStillWindow, GapClearsWindowSoOldBoundaryDoesNotCover)
         w.add(6.0 + i * 0.005, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);
     EXPECT_TRUE(w.still());
     w.add(5.0, 0.0, 0.0, 9.81, 0.0, 0.0, 0.0);  // 시각 역행 → 비움
+    EXPECT_EQ(w.size(), 1u);
     EXPECT_FALSE(w.still());
+}
+
+int main(int argc, char **argv)
+{
+    ::testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
 }

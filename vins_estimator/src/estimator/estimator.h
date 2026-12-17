@@ -329,6 +329,9 @@ public:
     std::atomic<double> rest_wake_steady_s_{0.0};  // 깬 벽(steady) 시각
     std::atomic<int>     lift_info_{static_cast<int>(rest_pause::LiftInfo::kUnknown)};
     std::atomic<int64_t> lift_recv_ns_{0};         // 마지막 들림 수신 steady ns (0 = 받은 적 없음)
+    // [SW1-2304] 들림 보류 로그 가장자리 — 백엔드 스레드 전용(processIMU·processImage)
+    bool rest_lift_hold_prev_{false};
+    bool rest_lift_cap_prev_{false};
     std::string         seed_reason_tag_;
     std::atomic<bool> leg_gate_active_now_{false};  // 다리 이벤트 진행 중(게이트 표본 입력, inputLegState 갱신)
     bool warmup_fallback_logged_{false};   // 저신뢰(폴백) init 경고 1회

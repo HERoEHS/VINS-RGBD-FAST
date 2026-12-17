@@ -1,6 +1,6 @@
 #!/bin/bash
-# VINS 쉬기 멈춤 무작위 재생 시험 1런: 노드 + TUM 기록기 + rest 주입기 + /proc 표본기 + bag 재생 → 3번 분석기 보고서
-# 사용: TASK_WS=<작업공간> VINS_ROOT=<VINS-RGBD-FAST/> [REPLAY_DOMAIN=<id>] [STATIONARY=1] \
+# VINS 쉬기 멈춤 재생 시험 1런: 노드 + TUM 기록기 + rest 주입기 + /proc 표본기 + bag 재생 → 3번 분석기 보고서
+# 사용: TASK_WS=<작업공간> VINS_ROOT=<VINS-RGBD-FAST/> [REPLAY_DOMAIN=<id>] [STATIONARY=1] [SCENARIO=random|lift] \
 #       rest_toggle_replay.sh <label> <config_yaml> <bag_dir> <out_dir> <seed> [toggles]
 #   replay_one.sh 와 같은 규약(env -i, 전용 도메인, 잔존 노드 중단, md5 기록, PID kill 만, python SIGINT 래퍼).
 #   입력 토픽은 bag metadata.yaml 에 있는 것만 고르고, 녹화된 /vins_estimator/odometry 는 절대 틀지 않는다.
@@ -14,6 +14,7 @@ REC=$VINS_ROOT/scripts/vins_tum_recorder.py
 INJ=$VINS_ROOT/scripts/eval/rest_toggle_injector.py
 EVAL=$VINS_ROOT/scripts/eval/rest_toggle_eval.py
 LEAD_S=${LEAD_S:-25}
+SCENARIO=${SCENARIO:-random}
 mkdir -p "$OUT"
 LOG=$OUT/$LABEL.log; TUM=$OUT/$LABEL.tum; META=$OUT/$LABEL.meta
 INJ_CSV=$OUT/$LABEL.inject.csv; PROC=$OUT/$LABEL.proc.csv; REPORT=$OUT/$LABEL.report.md
@@ -63,7 +64,7 @@ BAG_END_S=""
   echo "binary=$BIN"; echo "binary_md5=$(md5sum < "$BIN" | cut -d' ' -f1)"
   echo "vins_head=$(git -C "$VINS_ROOT" rev-parse HEAD) dirty=$(git -C "$VINS_ROOT" status --porcelain | wc -l)"
   echo "bag=$BAG"; echo "topics=${SELECTED[*]}"; echo "start=$(date -Is)"
-  echo "seed=$SEED"; echo "toggles=$TOGGLES"; echo "lead_s=$LEAD_S"
+  echo "seed=$SEED"; echo "toggles=$TOGGLES"; echo "lead_s=$LEAD_S"; echo "scenario=$SCENARIO"
   echo "inject_csv=$INJ_CSV"; echo "proc_csv=$PROC"; echo "report=$REPORT"
   echo "bag_duration_s=${BAG_DUR_S:-unknown}"; echo "bag_end_s=${BAG_END_S:-unknown}"
 } > "$META"
@@ -94,7 +95,7 @@ SAMP=$!
 sleep 3
 
 # ② 주입기 — bag 재생과 같은 시각에 띄운다
-"${CLEAN[@]}" "$ENVSETUP; exec python3 -c \"$PYWRAP\" $INJ --seed $SEED --toggles $TOGGLES --lead-s $LEAD_S --out $INJ_CSV" > "$OUT/$LABEL.inject.log" 2>&1 &
+"${CLEAN[@]}" "$ENVSETUP; exec python3 -c \"$PYWRAP\" $INJ --scenario $SCENARIO --seed $SEED --toggles $TOGGLES --lead-s $LEAD_S --out $INJ_CSV" > "$OUT/$LABEL.inject.log" 2>&1 &
 INJP=$!
 
 # ④ bag 재생(입력 토픽만)

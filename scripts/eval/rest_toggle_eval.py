@@ -95,6 +95,61 @@ def parse_inject(path):
     return publishes, segments
 
 
+def parse_lift_periods(path):
+    """주입 csv 의 들림 줄 → [{start, end, D, lifted, grounded}]. 들림 줄이 없으면 []."""
+    if not path or not os.path.exists(path):
+        return []
+    lift_msgs = []
+    lift_segments = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                t = float(parts[0])
+            except ValueError:
+                continue
+            if parts[1] == "lift" and len(parts) >= 3:
+                lift_msgs.append((t, parts[2]))
+            elif len(parts) >= 4 and parts[1] == "segment" and parts[2] == "lift":
+                try:
+                    lift_segments.append((t, float(parts[3])))
+                except ValueError:
+                    pass
+    lift_msgs.sort(key=lambda x: x[0])
+    periods = []
+    cur = None
+    for t, state in lift_msgs:
+        if state == "LIFTED":
+            if cur is None:
+                cur = {"lifted": [], "grounded": [], "start": t}
+            cur["lifted"].append(t)
+        elif state == "GROUNDED" and cur is not None:
+            cur["grounded"].append(t)
+            cur["end"] = cur["lifted"][-1]
+            periods.append(cur)
+            cur = None
+    if cur is not None:
+        cur["end"] = cur["lifted"][-1]
+        periods.append(cur)
+    out = []
+    for p0 in periods:
+        D = None
+        if lift_segments:
+            st, dd = min(lift_segments, key=lambda x: abs(x[0] - p0["start"]))
+            if abs(st - p0["start"]) <= 2.5:
+                D = dd
+        if D is None:
+            D = max(1.0, p0["end"] - p0["start"] + 1.0)
+        p0["D"] = D
+        out.append(p0)
+    return out
+
+
 def simulate_expected(publishes, segments=None, grid_s=GRID_S):
     """0.2 s 격자로 decider 를 돌려 want 오름/내림과 참 구간을 만든다."""
     if not publishes:
@@ -309,7 +364,7 @@ def linear_slope(xs, ys):
 
 
 def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
-            bag_duration=None, bag_end=None):
+            bag_duration=None, bag_end=None, lift_hold_max=60.0):
     publishes, segments = parse_inject(inject_path)
     ev = parse_log(log_path)
     rises, falls, want_intervals, pub_times = simulate_expected(publishes, segments)
@@ -538,6 +593,50 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
         f"[REBOOT-SEED] 까닭=rest 외 {ev['reboot_non_rest']}줄, "
         f"system reboot {ev['system_reboot']}줄")
 
+    # ── C10 들림 장면 (들림 csv 줄이 있을 때만) ───────────────────────────────
+    lift_periods = parse_lift_periods(inject_path)
+    if lift_periods:
+        c10_problems = []
+        c10_parts = []
+        for lp in lift_periods:
+            start, end, D = lp["start"], lp["end"], lp["D"]
+            wake = None
+            cand = [r for r, _ in resumes if abs(r - start) <= 3.0]
+            if cand:
+                wake = min(cand, key=lambda r: abs(r - start))
+            else:
+                candf = [f for f, _ in falls if abs(f - start) <= 3.0]
+                if candf:
+                    wake = min(candf, key=lambda f: abs(f - start))
+                else:
+                    wake = start
+            first = None
+            for t, _ in dawns:
+                if t >= wake - 1e-6:
+                    first = t
+                    break
+            if D < lift_hold_max:
+                lo, hi = end, end + 3.0
+                tag = f"D={D:g} [{end:.1f}+3s]"
+            else:
+                lo, hi = wake + lift_hold_max, wake + lift_hold_max + 3.0
+                tag = f"D={D:g} 상한{wake + lift_hold_max:.1f}+3s"
+            if first is None:
+                c10_problems.append(f"{tag}: 깸 {wake:.2f} 뒤 다시 섬 없음")
+            elif not (lo - 1e-6 <= first <= hi + 1e-6):
+                c10_problems.append(
+                    f"{tag}: 첫 다시 섬 {first:.2f} 이 [{lo:.2f},{hi:.2f}] 밖")
+            forbid_end = min(end, wake + lift_hold_max)
+            inside = [t for t, _ in dawns
+                      if start - 1e-6 <= t < forbid_end - 1e-9]
+            if inside:
+                c10_problems.append(
+                    f"{tag}: 들린 동안 다시 섬 {len(inside)}개(첫 {inside[0]:.2f})")
+            c10_parts.append(f"{tag}->{first:.2f}" if first is not None else f"{tag}->없음")
+        checks["C10"] = Check(
+            "C10", "PASS" if not c10_problems else "FAIL",
+            "; ".join(c10_problems[:6]) if c10_problems else "들림 " + ", ".join(c10_parts))
+
     return checks
 
 
@@ -548,7 +647,10 @@ def render_report(checks, header_lines=None):
         lines.append("")
     lines.append("| 검사 | 판정 | 내용 |")
     lines.append("|------|------|------|")
-    for key in ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"]:
+    keys = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"]
+    if "C10" in checks:
+        keys.append("C10")
+    for key in keys:
         c = checks[key]
         lines.append(f"| {c.key} | {c.verdict} | {c.summary} |")
     return "\n".join(lines) + "\n"
@@ -574,6 +676,8 @@ def main(argv=None):
     p.add_argument("--bag-duration", type=float, default=None)
     p.add_argument("--bag-end", type=float, default=None,
                    help="bag 끝 센서 시각 [s] (metadata starting_time + duration)")
+    p.add_argument("--lift-hold-max", type=float, default=60.0,
+                   help="들림 보류 상한 [s] (C10 D≥상한 판정용, 기본 60)")
     p.add_argument("--report", default=None)
     args = p.parse_args(argv)
 
@@ -584,7 +688,7 @@ def main(argv=None):
     exp_pauses = expected_pauses(want_ivs, nl_ivs)
     checks = analyze(args.log, args.inject, args.tum, args.proc,
                      stationary=args.stationary, bag_duration=args.bag_duration,
-                     bag_end=args.bag_end)
+                     bag_end=args.bag_end, lift_hold_max=args.lift_hold_max)
     text = render_report(checks, build_header(ev, exp_pauses, rises, falls))
     sys.stdout.write(text)
     if args.report:

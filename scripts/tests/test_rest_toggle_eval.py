@@ -1,5 +1,6 @@
 # 쉬기 멈춤 무작위 재생 시험 도구 단위 시험(ROS 없음) — Decider·분석기 C1~C4·C6·주입기 일정.
 # 실행: cd R && python3 -m pytest scripts/tests/test_rest_toggle_eval.py -q
+import json
 import math
 import os
 import subprocess
@@ -239,3 +240,106 @@ def test_plan_only_deterministic_and_ranges(tmp_path):
     for t0, _, dur in segs:
         assert t0 == pytest.approx(t, abs=1e-5)
         t += dur
+
+
+def test_plan_only_lift_scenario_schedule(tmp_path):
+    out = str(tmp_path / "lift.csv")
+    r = subprocess.run(
+        [sys.executable, INJECTOR, "--scenario", "lift", "--lead-s", "25",
+         "--out", out, "--plan-only"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert r.returncode == 0, r.stderr.decode()
+    segs = _read_segments(out)
+    assert segs[0][1] == "awake" and segs[0][2] == pytest.approx(25.0)
+    assert segs[-1][1] == "awake" and segs[-1][2] == pytest.approx(10.0)
+    mid = segs[1:-1]
+    expected = []
+    for D in (3, 12, 70):
+        expected += [("rest", 8.0), ("lift", float(D)), ("grounded", 15.0)]
+    assert len(mid) == len(expected)
+    for (_, kind, dur), (ek, ed) in zip(mid, expected):
+        assert kind == ek and dur == pytest.approx(ed)
+    t = 0.0
+    for t0, _, dur in segs:
+        assert t0 == pytest.approx(t, abs=1e-5)
+        t += dur
+
+
+def test_lift_json_build_has_buildjson_key_order():
+    s = inj.build_lift_json("LIFTED", 2, 1000.123, 990.5)
+    j = json.loads(s)
+    assert list(j.keys()) == [
+        "schema", "session", "stamp", "state", "lift_seq", "last_lift", "inputs_ok",
+        "touch_gate", "judging", "last_imu_stamp", "data_session_start", "self_motion"]
+    assert list(j["inputs_ok"].keys()) == ["imu", "odom", "dock_state", "touch", "clock"]
+    assert j["session"] == "inj" and j["stamp"] == 1000.123 and j["state"] == "LIFTED"
+    assert j["lift_seq"] == 2 and j["last_lift"] is None and j["judging"] is True
+    assert all(j["inputs_ok"].values())
+
+
+# ── C10 들림 장면 ────────────────────────────────────────────────────────────
+
+def _lift_inject_csv(D=3.0, lift_start=BASE + 9.0):
+    lines = [f"{BASE:.6f},lift,GROUNDED"]
+    lines.append(f"{BASE:.6f},segment,awake,1.000000")
+    lines.append(f"{BASE:.6f},awake,awake")
+    t_rest = BASE + 1.0
+    lines.append(f"{t_rest:.6f},segment,rest,8.000000")
+    for k in range(40):
+        lines.append(f"{t_rest + 0.2 * k:.6f},rest,rest")
+    t_lift = lift_start
+    lines.append(f"{t_lift:.6f},segment,lift,{D:.6f}")
+    n_lift = int(D)
+    for k in range(n_lift):
+        lines.append(f"{t_lift + 1.0 * k:.6f},lift,LIFTED")
+    t_ground = t_lift + D
+    lines.append(f"{t_ground:.6f},segment,grounded,15.000000")
+    for k in range(15):
+        lines.append(f"{t_ground + 1.0 * k:.6f},lift,GROUNDED")
+    # 그동안 rest_mode awake 5 Hz
+    rest_n = int((D + 15.0) / 0.2)
+    for k in range(rest_n):
+        lines.append(f"{t_lift + 0.2 * k:.6f},awake,awake")
+    t_tail = t_ground + 15.0
+    lines.append(f"{t_tail:.6f},segment,awake,10.000000")
+    for k in range(50):
+        lines.append(f"{t_tail + 0.2 * k:.6f},awake,awake")
+    return "\n".join(lines) + "\n"
+
+
+def _lift_log_text(lift_start, resume_t, dawn_t):
+    lines = [
+        "[INFO] [990.000000] [vins_init_diag]: [INIT-DIAG] init끝 세션#1 t=10.000 경로=static",
+        f"[INFO] [{BASE + 3.1:.6f}] [vins_estimator]: "
+        "[REST-PAUSE] 멈춤 시드=앵커 나이 1.0 s (0.000, 0.000, 0.0deg)",
+        f"[INFO] [{resume_t:.6f}] [vins_estimator]: [REST-PAUSE] 재개 쉰 8.0 s 까닭=awake",
+        f"[INFO] [{dawn_t:.6f}] [vins_rest_pause]: "
+        "[REST-PAUSE] 다시 섬 깸→해 1.50 s(자료) 벽 1.50 s 경로=static",
+        "[INFO] [1100.000000] [vins_estimator]: end",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _lift_case(tmp_path, dawn_t, D=3.0):
+    lift_start = BASE + 9.0
+    inj_p = _write(tmp_path / "inject.csv", _lift_inject_csv(D=D, lift_start=lift_start))
+    log_p = _write(tmp_path / "node.log",
+                   _lift_log_text(lift_start, lift_start + 0.1, dawn_t))
+    tum_p = _write(tmp_path / "out.tum", _tum_text())
+    proc_p = _write(tmp_path / "proc.csv", _proc_text())
+    return ev.analyze(log_p, inj_p, tum_p, proc_p, stationary=True, bag_duration=11.0)
+
+
+def test_c10_pass_when_dawn_after_grounded(tmp_path):
+    res = _lift_case(tmp_path, dawn_t=BASE + 12.5)
+    assert res["C10"].verdict == "PASS", res["C10"].summary
+
+
+def test_c10_fail_when_dawn_while_lifted(tmp_path):
+    res = _lift_case(tmp_path, dawn_t=BASE + 10.0)
+    assert res["C10"].verdict == "FAIL", res["C10"].summary
+
+
+def test_c10_fail_when_dawn_too_late(tmp_path):
+    res = _lift_case(tmp_path, dawn_t=BASE + 15.0)
+    assert res["C10"].verdict == "FAIL", res["C10"].summary

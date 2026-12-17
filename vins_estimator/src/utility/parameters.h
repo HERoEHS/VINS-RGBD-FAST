@@ -339,6 +339,7 @@ extern double      REST_PAUSE_SEED_MAX_AGE_S;    // 정화 pose 시드 나이 �
 extern double      REST_PAUSE_BUFFER_KEEP_S;     // 쉬는 동안 버퍼에 남길 최근 시간
 extern std::string REST_PAUSE_LIFT_TOPIC;        // 들림 상태 토픽(std_msgs/String JSON 1 Hz)
 extern double      REST_PAUSE_LIFT_STALE_S;      // 들림 신호 나이 상한 [s]
+extern double      REST_PAUSE_LIFT_HOLD_MAX_S;   // 신선한 들림 보류 상한(깬 뒤 경과) [s]
 extern int         REST_PAUSE_INIT_IMU_STILL;    // 쉬기 깸 세션 문지기에 IMU 정지 조건 추가
 extern double      REST_PAUSE_INIT_WAIT_MAX_S;   // 엄격 모드 최대 유지 시간
 extern double      REST_PAUSE_IMU_STILL_WINDOW_S;
