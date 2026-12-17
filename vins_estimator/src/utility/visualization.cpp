@@ -1,5 +1,6 @@
 #include "visualization.h"
 #include <cmath>
+#include <cstdlib>
 #include "parameters.h"
 #include "output_dir.h"
 #include <chrono>
@@ -226,8 +227,13 @@ void printStatistics(const Estimator &estimator, double t)
 {
     if (estimator.solver_flag != Estimator::SolverFlag::NON_LINEAR)
         return;
-    printf("position: %f, %f, %f\r", estimator.Ps[WINDOW_SIZE].x(), estimator.Ps[WINDOW_SIZE].y(),
-           estimator.Ps[WINDOW_SIZE].z());
+    // 위치를 터미널 한 줄 덮어쓰기(\r)로 찍는 출력 — 기본 끔, VINS_PRINT_POSITION 이 있을 때만.
+    // 까닭: 서비스로 돌면 journald 가 \r 줄을 글자 아닌 덩어리([N blob data])로 쌓아 읽을 수 없고
+    //   양만 많다(edieOS .125 12-17: 186분 5,935줄 = journal 의 11 %). 진단 로그 관례(estimator.cpp VINS_*_LOG)와 같은 모양.
+    static const bool print_position = (std::getenv("VINS_PRINT_POSITION") != nullptr);
+    if (print_position)
+        printf("position: %f, %f, %f\r", estimator.Ps[WINDOW_SIZE].x(), estimator.Ps[WINDOW_SIZE].y(),
+               estimator.Ps[WINDOW_SIZE].z());
 
     if (SHOW_TRACK && g_node)
     {
