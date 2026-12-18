@@ -1045,7 +1045,7 @@ void readParameters(rclcpp::Node* node)
                                  ? 5.0 : (double)fsSettings["rest_slow_init_grace_s"];
     RCLCPP_INFO(node->get_logger(),
                 "REST_SLOW: %s topic=%s stale=%.2fs hold=%.2fs hz=%.2f grace=%.1fs",
-                REST_SLOW_ENABLE ? "켬" : "끔(기본)", REST_SLOW_TOPIC.c_str(),
+                REST_SLOW_ENABLE ? "켬" : "끔", REST_SLOW_TOPIC.c_str(),  // 12-18 부터 yaml 기본이 1(켬)이라 "(기본)" 을 뗐다
                 REST_SLOW_STALE_S, REST_SLOW_ENTER_HOLD_S, REST_SLOW_HZ, REST_SLOW_INIT_GRACE_S);
 
     fsSettings.release();

@@ -331,7 +331,7 @@ extern int    WARMUP_GATE_BUDGET_SAMPLES;  // 예산 폴백: 총 관측 상한 (
 
 // ===== [SW1-2304] 충전 중 쉬기(v0.5) — 기본 꺼짐(0)이면 지금 동작 그대로 =====
 //   설계: bag/analysis/vins_rest_pause_20261217/DESIGN_v0.5.md
-extern int         REST_SLOW_ENABLE;          // 0=끔(기본), 1=쉬는 동안 받기 상한 저속
+extern int         REST_SLOW_ENABLE;          // 0=끔, 1=쉬는 동안 받기 상한 저속(yaml 기본 1, 키 없으면 0)
 extern std::string REST_SLOW_TOPIC;           // std_msgs/String "rest"/"awake" 토픽
 extern double      REST_SLOW_STALE_S;         // 신호 나이가 이보다 크면 끊김
 extern double      REST_SLOW_ENTER_HOLD_S;    // rest 연속 유지 시간

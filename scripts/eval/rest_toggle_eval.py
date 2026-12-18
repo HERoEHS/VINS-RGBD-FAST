@@ -21,6 +21,8 @@ TICK_TOL_S = 0.25
 DAWN_DEADLOCK_S = 15.0
 STALE_S = 2.0
 HOLD_S = 2.0
+# 해가 선 뒤 저속을 미루는 시간(노드 rest_slow_init_grace_s 기본) — 노드 로그 'REST_SLOW:' 줄 값이 있으면 그것을 쓴다
+GRACE_S = 5.0
 GRID_S = 0.2
 
 
@@ -154,7 +156,7 @@ def parse_lift_periods(path):
     return out
 
 
-def simulate_expected(publishes, segments=None, grid_s=GRID_S):
+def simulate_expected(publishes, segments=None, grid_s=GRID_S, stale_s=STALE_S, hold_s=HOLD_S):
     """0.2 s 격자로 decider 를 돌려 want 오름/내림과 참 구간을 만든다."""
     if not publishes:
         return [], [], [], []
@@ -164,7 +166,7 @@ def simulate_expected(publishes, segments=None, grid_s=GRID_S):
         last_end = max(last_end, segments[-1][0] + segments[-1][2])
     end_t = last_end + 0.5
 
-    decider = RestDecider()
+    decider = RestDecider(stale_s=stale_s, hold_s=hold_s)
     last_is_rest = False
     has = False
     last_recv = 0.0
@@ -205,6 +207,15 @@ def simulate_expected(publishes, segments=None, grid_s=GRID_S):
 LOG_TS_RE = re.compile(r"\[(?:INFO|WARN|ERROR|DEBUG|FATAL)\]\s*\[([0-9]+(?:\.[0-9]+)?)\]")  # 줄 머리에 잘린 "position: …" 출력이 붙을 수 있어 줄 어디서든 찾는다
 
 
+REST_SLOW_CFG_RE = re.compile(
+    r"REST_SLOW: (\S+) topic=\S+ stale=([0-9.]+)s hold=([0-9.]+)s hz=([0-9.]+) grace=([0-9.]+)s")
+
+
+# 해(NON_LINEAR)를 내리는 노드 경로 셋 — 모두 clearState 뒤 해 거울을 끄고, 다시 서면 유예부터 센다(critic: 셋 다 구간을 끊어야 함)
+#   "system reboot!"(estimator 실패 감지) · "[GAP-RESET] restart the estimator …"(영상 끊김) · "restart the estimator!"(재설정 요청)
+RESET_MARKS = ("system reboot", "restart the estimator")
+
+
 def parse_log(path):
     events = {
         "pauses": [],
@@ -217,6 +228,8 @@ def parse_log(path):
         "reboot_non_rest": 0,
         "system_reboot": 0,
         "reboot_ts": [],   # 해가 내려간 시각(failure detection 재부팅) — 해가 선 구간의 끝
+        "cfg": None,       # 노드 시작 줄 'REST_SLOW: 켬 … stale= hold= hz= grace=' 의 값(없으면 None)
+        "lines": 0,        # 시각이 붙은 로그 줄 수(0 이면 로그가 비었음)
     }
     if not path or not os.path.exists(path):
         return events
@@ -235,14 +248,20 @@ def parse_log(path):
             if not m:
                 continue
             t = float(m.group(1))
+            events["lines"] += 1
+            cm = REST_SLOW_CFG_RE.search(line)
+            if cm and events["cfg"] is None:
+                events["cfg"] = {"enabled": cm.group(1).startswith("켬"), "stale": float(cm.group(2)),
+                                 "hold": float(cm.group(3)), "hz": float(cm.group(4)),
+                                 "grace": float(cm.group(5))}
             if events["log_end"] is None or t > events["log_end"]:
                 events["log_end"] = t
-            if "system reboot" in line:
+            if any(k in line for k in RESET_MARKS):
                 events["reboot_ts"].append(t)
             if "[REST-SLOW] 저속 시작" in line:
                 events["pauses"].append(t)
             elif "[REST-SLOW] 저속 끝" in line:
-                rm = re.search(r"까닭=(awake|stale)", line)
+                rm = re.search(r"까닭=(awake|stale|reinit)", line)
                 events["resumes"].append((t, rm.group(1) if rm else "?"))
             elif "[INIT-DIAG] init끝" in line:
                 events["init_ends"].append(t)
@@ -281,21 +300,20 @@ def nonlinear_intervals(init_ends, pauses, log_end, reboots=()):
     return merged
 
 
-def expected_pauses(want_intervals, nl_intervals, reboots=()):
+def expected_pauses(want_intervals, nl_intervals, reboots=(), grace_s=GRACE_S):
     out = []
     for rise, fall in want_intervals:
-        best = None
+        # 한 rest 구간 안에서 VINS 가 스스로 재부팅해 해가 다시 서면(까닭=reinit 뒤) 저속에 다시 들어간다 —
+        #   해가 선 구간마다 하나씩 기대한다(#19 재리뷰 P2: 재초기화 중 rest 유지).
         for s, e in nl_intervals:
-            cand = max(rise, s)
+            # 노드는 해가 선 뒤 grace_s 동안은 쉬는 중이어도 평소 주기 — 이미 rest 인 채로 (재)초기화가 끝나면 s+grace 에 들어간다
+            cand = max(rise, s + grace_s)
             # 해가 선 구간은 실제 멈춤에서 끝나는데, 그 멈춤이 격자 박자 차이로 기대보다 먼저 올 수 있다 — 한 칸 여유
             # 그 순간 바로 뒤 VINS 자체 재부팅이 나면 트래커가 잠금을 얻을 때 이미 INITIAL 이라 거부된다 → 다음 구간으로
             if any(cand - TICK_TOL_S <= rb <= cand + WAKE_TOL_S for rb in reboots):
                 continue
             if cand < min(fall, e + TICK_TOL_S) - 1e-9:
-                if best is None or cand < best:
-                    best = cand
-        if best is not None:
-            out.append(best)
+                out.append(cand)
     out.sort()
     return out
 
@@ -374,9 +392,11 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
             bag_duration=None, bag_end=None, lift_hold_max=60.0):
     publishes, segments = parse_inject(inject_path)
     ev = parse_log(log_path)
-    rises, falls, want_intervals, pub_times = simulate_expected(publishes, segments)
+    cfg = ev["cfg"] or {"stale": STALE_S, "hold": HOLD_S, "grace": GRACE_S}
+    rises, falls, want_intervals, pub_times = simulate_expected(
+        publishes, segments, stale_s=cfg["stale"], hold_s=cfg["hold"])
     nl_ivs = nonlinear_intervals(ev["init_ends"], ev["pauses"], ev["log_end"], ev["reboot_ts"])
-    exp_pauses = expected_pauses(want_intervals, nl_ivs, ev["reboot_ts"])
+    exp_pauses = expected_pauses(want_intervals, nl_ivs, ev["reboot_ts"], grace_s=cfg["grace"])
     pauses = ev["pauses"]
     resumes = ev["resumes"]
     dawns = ev["dawns"]
@@ -387,6 +407,8 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
 
     # ── C1 교착 0 (v0.5: 재초기화 없음 → crash·TUM 끝만 본다) ────────────────
     c1_problems = []
+    if ev["lines"] == 0:  # 로그가 비면 모든 기대가 사라져 PASS 로 새므로 먼저 막는다(#19 재리뷰 P2)
+        c1_problems.append("노드 로그 비어 있음")
     if ev["crash_markers"] != 0:
         c1_problems.append(f"crash 표지 {ev['crash_markers']}개")
     tum_note = ""
@@ -431,6 +453,9 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
 
     # ── C3 저속 시작 맞춤(v0.5: 시드 재시도 없음) ─────────────────────────────
     c3_problems = []
+    if want_intervals and not nl_ivs:
+        # rest 는 쐈는데 해가 선 기록(init끝)이 없으면 기대 저속 진입 자체를 셀 수 없다 — 통과로 두지 않는다(#19 재리뷰 P2)
+        c3_problems.append(f"want 참 {len(want_intervals)}구간인데 init끝 기록 0 — 기대 저속 진입을 셀 수 없음")
     for e in exp_pauses:
         hits = [p for p in pauses if e - TICK_TOL_S <= p <= e + WAKE_TOL_S + 1e-6]
         if len(hits) != 1:

@@ -340,7 +340,7 @@ def test_c10_is_info_in_v05(tmp_path):
 
 def _main_args(tmp_path, log_text=None):
     d = tmp_path
-    return ["--log", _write(d / "node.log", log_text or _log_text()),
+    return ["--log", _write(d / "node.log", _log_text() if log_text is None else log_text),
             "--inject", _write(d / "inject.csv", _inject_csv()),
             "--tum", _write(d / "out.tum", _tum_text()),
             "--proc", _write(d / "proc.csv", _proc_text()),
@@ -389,3 +389,104 @@ def test_main_exit_nonzero_for_fail_in_any_check(tmp_path, monkeypatch, key):
 
     monkeypatch.setattr(ev, "analyze", fake)
     assert ev.main(_main_args(tmp_path)) == ev.EXIT_FAIL
+
+
+# ── #19 재리뷰 P2: 빈 로그는 실패, 해가 선 뒤 유예(grace)를 기대 시각에 반영 ────────────
+
+
+def _inject_rest(t0, dur, tail=10.0):
+    """BASE 부터 awake t0 초 → rest dur 초 → awake tail 초(0.2 s 간격 발행)."""
+    lines = [f"{BASE:.6f},segment,awake,{t0:.6f}"]
+    lines += [f"{BASE + 0.2 * k:.6f},awake,awake" for k in range(int(t0 / 0.2))]
+    tr = BASE + t0
+    lines.append(f"{tr:.6f},segment,rest,{dur:.6f}")
+    lines += [f"{tr + 0.2 * k:.6f},rest,rest" for k in range(int(dur / 0.2))]
+    ta = tr + dur
+    lines.append(f"{ta:.6f},segment,awake,{tail:.6f}")
+    lines += [f"{ta + 0.2 * k:.6f},awake,awake" for k in range(int(tail / 0.2))]
+    return "\n".join(lines) + "\n"
+
+
+def _log_lines(*items, cfg_grace=None):
+    out = []
+    if cfg_grace is not None:
+        out.append(f"[INFO] [{BASE - 20:.6f}] [vins_estimator]: REST_SLOW: 켬 topic=/edie/system/rest_mode "
+                   f"stale=2.00s hold=2.00s hz=1.00 grace={cfg_grace:.1f}s")
+    for t, msg in items:
+        out.append(f"[INFO] [{BASE + t:.6f}] [vins_estimator]: {msg}")
+    out.append(f"[INFO] [{BASE + 40:.6f}] [vins_estimator]: end")
+    return "\n".join(out) + "\n"
+
+
+def _case(tmp_path, inject_text, log_text):
+    d = tmp_path
+    return ev.analyze(_write(d / "node.log", log_text), _write(d / "inject.csv", inject_text),
+                      _write(d / "out.tum", _tum_text()), _write(d / "proc.csv", _proc_text()),
+                      stationary=True, bag_duration=None)
+
+
+def test_main_exit_nonzero_on_empty_node_log(tmp_path, capsys):
+    args = _main_args(tmp_path, log_text="")
+    assert ev.main(args) == ev.EXIT_FAIL
+    err = capsys.readouterr().err
+    assert "C1" in err and "C3" in err
+
+
+def test_expected_pauses_applies_init_grace():
+    # 리뷰 예: rest=[10,30], 해가 선 구간=[12,40] → 노드는 12+5=17 s 에 저속 진입
+    assert ev.expected_pauses([(10.0, 30.0)], [(12.0, 40.0)], grace_s=5.0) == [17.0]
+    # rest 가 유예보다 먼저 끝나면 저속 진입 기대 없음
+    assert ev.expected_pauses([(10.0, 15.0)], [(12.0, 40.0)], grace_s=5.0) == []
+
+
+def test_c3_uses_grace_when_init_ends_during_rest(tmp_path):
+    inj = _inject_rest(1.0, 15.0)  # rest 1~16 s → want 참 3~16 s
+    init = (6.0, "[INIT-DIAG] init끝 세션#1 t=6.000 경로=static")
+    ok = _case(tmp_path, inj, _log_lines(init, (11.0, "[REST-SLOW] 저속 시작 1.00 Hz"),
+                                         (16.2, "[REST-SLOW] 저속 끝 쉰 5.2 s 까닭=awake")))
+    assert ok["C3"].verdict == "PASS", ok["C3"].summary
+    early = _case(tmp_path, inj, _log_lines(init, (6.2, "[REST-SLOW] 저속 시작 1.00 Hz"),
+                                            (16.2, "[REST-SLOW] 저속 끝 쉰 10.0 s 까닭=awake")))
+    assert early["C3"].verdict == "FAIL"  # 유예를 무시하고 바로 들어가면 틀림
+
+
+def test_grace_read_from_node_config_line(tmp_path):
+    inj = _inject_rest(1.0, 15.0)
+    init = (6.0, "[INIT-DIAG] init끝 세션#1 t=6.000 경로=static")
+    res = _case(tmp_path, inj, _log_lines(init, (9.0, "[REST-SLOW] 저속 시작 1.00 Hz"),
+                                          (16.2, "[REST-SLOW] 저속 끝 쉰 7.2 s 까닭=awake"), cfg_grace=3.0))
+    assert res["C3"].verdict == "PASS", res["C3"].summary  # 6+3=9 s
+
+
+def test_c3_uses_grace_after_reinit_during_rest(tmp_path):
+    # rest 가 이어지는 동안 VINS 가 스스로 재부팅하고 다시 해가 서면, 그때부터 다시 유예
+    inj = _inject_rest(1.0, 20.0)  # want 참 3~21 s
+    res = _case(tmp_path, inj, _log_lines(
+        (0.0, "[INIT-DIAG] init끝 세션#1 t=0.000 경로=static"),
+        (5.2, "[REST-SLOW] 저속 시작 1.00 Hz"),  # 첫 해 0 s + 유예 5 s
+        (6.0, "system reboot"),
+        (6.1, "[REST-SLOW] 저속 끝 쉰 0.9 s 까닭=reinit"),
+        (8.0, "[INIT-DIAG] init끝 세션#2 t=8.000 경로=static"),
+        (13.0, "[REST-SLOW] 저속 시작 1.00 Hz"),
+        (21.2, "[REST-SLOW] 저속 끝 쉰 8.2 s 까닭=awake")))
+    assert res["C3"].verdict == "PASS", res["C3"].summary
+
+
+@pytest.mark.parametrize("reset_line", [
+    "system reboot!",
+    "[GAP-RESET] restart the estimator (seed capture + clearState)",
+    "restart the estimator!",
+])
+def test_every_reset_path_splits_nonlinear_and_expects_reentry(tmp_path, reset_line):
+    # 해를 내리는 세 경로 모두 구간을 끊어 재진입을 하나 더 기대해야 한다 — 빠지면 FAIL(critic)
+    inj = _inject_rest(1.0, 20.0)
+    head = [(0.0, "[INIT-DIAG] init끝 세션#1 t=0.000 경로=static"),
+            (5.2, "[REST-SLOW] 저속 시작 1.00 Hz"),
+            (6.0, reset_line),
+            (6.1, "[REST-SLOW] 저속 끝 쉰 0.9 s 까닭=reinit"),
+            (8.0, "[INIT-DIAG] init끝 세션#2 t=8.000 경로=static")]
+    tail = [(21.2, "[REST-SLOW] 저속 끝 쉰 8.2 s 까닭=awake")]
+    ok = _case(tmp_path, inj, _log_lines(*head, (13.0, "[REST-SLOW] 저속 시작 1.00 Hz"), *tail))
+    assert ok["C3"].verdict == "PASS", ok["C3"].summary
+    missed = _case(tmp_path, inj, _log_lines(*head, *tail))
+    assert missed["C3"].verdict == "FAIL", missed["C3"].summary
