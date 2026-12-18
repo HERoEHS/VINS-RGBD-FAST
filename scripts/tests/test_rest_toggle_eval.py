@@ -333,3 +333,29 @@ def test_c10_is_info_in_v05(tmp_path):
     res = _lift_case(tmp_path, D=3.0)
     assert res["C10"].verdict == "INFO", res["C10"].summary
     assert "v0.5" in res["C10"].summary
+
+
+# ── 종료 코드(PR #19 리뷰 P2): FAIL 이 있으면 0 이 아니어야 자동 회귀가 실패를 잡는다 ──
+
+
+def _main_args(tmp_path, log_text=None):
+    d = tmp_path
+    return ["--log", _write(d / "node.log", log_text or _log_text()),
+            "--inject", _write(d / "inject.csv", _inject_csv()),
+            "--tum", _write(d / "out.tum", _tum_text()),
+            "--proc", _write(d / "proc.csv", _proc_text()),
+            "--stationary", "--bag-duration", "11.0",
+            "--report", str(d / "report.md")]
+
+
+def test_main_exit_zero_when_no_fail(tmp_path):
+    args = _main_args(tmp_path)
+    checks = ev.analyze(args[1], args[3], args[5], args[7], stationary=True, bag_duration=11.0)
+    assert not [k for k, c in checks.items() if c.verdict == "FAIL"]
+    assert ev.main(args) == 0
+
+
+def test_main_exit_nonzero_when_any_fail(tmp_path, capsys):
+    args = _main_args(tmp_path, log_text=_log_text(resume_t=6.2))  # C4 FAIL 장면
+    assert ev.main(args) == ev.EXIT_FAIL != 0
+    assert "FAIL: C4" in capsys.readouterr().err

@@ -636,6 +636,9 @@ def build_header(events, exp_pauses, rises, falls):
     ]
 
 
+EXIT_FAIL = 1  # 검사 하나라도 FAIL 이면 이 종료 코드
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="rest pause toggle replay analyzer")
     p.add_argument("--log", required=True)
@@ -667,6 +670,12 @@ def main(argv=None):
             os.makedirs(d, exist_ok=True)
         with open(args.report, "w", encoding="utf-8") as f:
             f.write(text)
+    # 자동 회귀에서 FAIL 이 성공으로 묻히지 않게 종료 코드로 알린다(PR #19 리뷰 P2):
+    #   0 = FAIL 없음(PASS·INFO 만), 1 = FAIL 하나 이상, 2 = 인자 오류(argparse)
+    failed = [k for k, c in checks.items() if c.verdict == "FAIL"]
+    if failed:
+        sys.stderr.write("FAIL: " + ", ".join(sorted(failed)) + "\n")
+        return EXIT_FAIL
     return 0
 
 

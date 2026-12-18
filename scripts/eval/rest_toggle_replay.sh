@@ -3,6 +3,7 @@
 # 사용: TASK_WS=<작업공간> VINS_ROOT=<VINS-RGBD-FAST/> [REPLAY_DOMAIN=<id>] [STATIONARY=1] [SCENARIO=random|lift] \
 #       rest_toggle_replay.sh <label> <config_yaml> <bag_dir> <out_dir> <seed> [toggles]
 #   replay_one.sh 와 같은 규약(env -i, 전용 도메인, 잔존 노드 중단, md5 기록, PID kill 만, python SIGINT 래퍼).
+#   종료 코드: 0 = 검사 FAIL 없음, 1 = FAIL 있음(분석기), 3 = 잔존 노드, 4 = 입력 토픽 없음, 그 밖 = 분석기 오류.
 #   입력 토픽은 bag metadata.yaml 에 있는 것만 고르고, 녹화된 /vins_estimator/odometry 는 절대 틀지 않는다.
 #   주입기는 bag 재생 시작과 동시에 띄운다. bag 이 끝나면 주입기→표본기→기록기→노드 순으로 정리한다.
 set -u
@@ -137,4 +138,5 @@ REPORT_RC=$?
 echo "analyzer_exit=$REPORT_RC" >> "$META"
 cat "$META"
 [ -f "$REPORT" ] && cat "$REPORT"
-exit 0
+# 분석기 종료 코드를 그대로 넘긴다(0 = FAIL 없음, 1 = FAIL 있음, 그 밖 = 분석기 오류) — PR #19 리뷰 P2
+exit "$REPORT_RC"
