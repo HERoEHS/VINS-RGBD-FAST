@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# 쉬기 멈춤 무작위 시험 분석기(ROS 불필요): 노드 로그·주입 csv·TUM·/proc 표본 csv → C1~C9 판정·보고서.
+# 쉬기 저속 유지(v0.5) 무작위 시험 분석기(ROS 불필요): 노드 로그·주입 csv·TUM·/proc 표본 csv → C1~C9 판정·보고서.
 # 사용: rest_toggle_eval.py --log <log> --inject <csv> --tum <tum> --proc <csv>
 #       [--stationary] [--bag-duration <s>] [--report <md>]
 # 모든 시각 비교는 벽시계 epoch(로그 머리 시각·주입 csv). TUM 은 센서 시각이라 C6(과 C1 끝 확인)에만 쓴다.
-# 기대 사건은 rest_pause.h 의 RestPauseDecider 를 그대로 옮긴 파이썬판을 0.2 s 격자로 돌려 만든다.
+# 기대 사건은 rest_slow.h 의 RestDecider 를 그대로 옮긴 파이썬판을 0.2 s 격자로 돌려 만든다.
+# v0.5 로그: "[REST-SLOW] 저속 시작 ..." / "[REST-SLOW] 저속 끝 쉰 ... 까닭=..." — 재초기화 없음.
 
 import argparse
 import math
@@ -23,8 +24,8 @@ HOLD_S = 2.0
 GRID_S = 0.2
 
 
-class RestPauseDecider:
-    """rest_pause.h RestPauseDecider 그대로."""
+class RestDecider:
+    """rest_slow.h RestDecider 그대로."""
 
     def __init__(self, stale_s=STALE_S, hold_s=HOLD_S):
         self.stale_s = stale_s
@@ -54,6 +55,9 @@ class RestPauseDecider:
         self.hold_start_s = 0.0
         self.want = False
         self.exit_awake = False
+
+
+RestPauseDecider = RestDecider  # v0.4 이름 호환
 
 
 @dataclass
@@ -160,7 +164,7 @@ def simulate_expected(publishes, segments=None, grid_s=GRID_S):
         last_end = max(last_end, segments[-1][0] + segments[-1][2])
     end_t = last_end + 0.5
 
-    decider = RestPauseDecider()
+    decider = RestDecider()
     last_is_rest = False
     has = False
     last_recv = 0.0
@@ -232,19 +236,11 @@ def parse_log(path):
                 events["log_end"] = t
             if "system reboot" in line:
                 events["reboot_ts"].append(t)
-            if "[REST-PAUSE] 멈춤" in line:
+            if "[REST-SLOW] 저속 시작" in line:
                 events["pauses"].append(t)
-            elif "[REST-PAUSE] 재개" in line:
+            elif "[REST-SLOW] 저속 끝" in line:
                 rm = re.search(r"까닭=(awake|stale)", line)
                 events["resumes"].append((t, rm.group(1) if rm else "?"))
-            elif "[REST-PAUSE] 다시 섬" in line:
-                # 새 로그는 "깸→해 X s(자료) 벽 Y s" — 합격선은 벽 값(백엔드 밀림 포함, 설계 v0.4)으로 본다
-                wm = re.search(r"벽\s+([0-9]+(?:\.[0-9]+)?)\s*s", line)
-                dm = re.search(r"깸→해\s+([0-9]+(?:\.[0-9]+)?)\s*s", line)
-                v = float(wm.group(1)) if wm else (float(dm.group(1)) if dm else float("nan"))
-                events["dawns"].append((t, v))
-            elif "[REST-PAUSE] 거부" in line:
-                events["rejects"].append(t)
             elif "[INIT-DIAG] init끝" in line:
                 events["init_ends"].append(t)
     events["pauses"].sort()
@@ -260,8 +256,8 @@ def parse_log(path):
 
 def nonlinear_intervals(init_ends, pauses, log_end, reboots=()):
     ivs = []
-    # 해가 선 구간은 다음 멈춤 또는 다음 VINS 자체 재부팅(failure detection) 중 먼저 오는 것에서 끝난다
-    ends = sorted(list(pauses) + list(reboots))
+    # v0.5 는 쉬는 동안 해를 내리지 않는다(재초기화 없음) — 해가 선 구간은 다음 VINS 자체 재부팅에서만 끝난다.
+    ends = sorted(list(reboots))
     for t_i in init_ends:
         end = None
         for p in ends:
@@ -385,19 +381,9 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
     proc = parse_proc(proc_path)
 
     checks = {}
-    # 들림 장면이면 깸 뒤 일부러 기다린다(들린 동안 초기화 보류, 상한 lift_hold_max) — C1 창을 넓히고 C5 는 C10 에 맡긴다
-    lift_mode = bool(parse_lift_periods(inject_path))
-    deadlock_s = max(DAWN_DEADLOCK_S, lift_hold_max + 5.0) if lift_mode else DAWN_DEADLOCK_S
 
-    # ── C1 교착 0 ────────────────────────────────────────────────────────────
+    # ── C1 교착 0 (v0.5: 재초기화 없음 → crash·TUM 끝만 본다) ────────────────
     c1_problems = []
-    log_end = ev["log_end"]
-    for r, why in resumes:
-        if log_end - r <= deadlock_s:
-            continue
-        ok = any(r - 1e-6 <= dt <= r + deadlock_s + 1e-6 for dt, _ in dawns)
-        if not ok:
-            c1_problems.append(f"재개 {r:.2f} 뒤 {deadlock_s:.0f}s 안 다시 섬 없음")
     if ev["crash_markers"] != 0:
         c1_problems.append(f"crash 표지 {ev['crash_markers']}개")
     tum_note = ""
@@ -417,7 +403,8 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
             tum_note = f", TUM끝-bag끝={diff:+.2f}s"
     checks["C1"] = Check(
         "C1", "PASS" if not c1_problems else "FAIL",
-        ("교착·crash 0" + tum_note) if not c1_problems else "; ".join(c1_problems))
+        ("교착·crash 0(v0.5 재초기화 없음)" + tum_note)
+        if not c1_problems else "; ".join(c1_problems))
 
     # ── C2 깜빡임 ────────────────────────────────────────────────────────────
     blink_fail = []
@@ -434,41 +421,30 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
         inside = [p for p in pauses if seg_t0 - 1e-6 <= p < seg_t1]
         if inside:
             blink_fail.append(
-                f"짧은 rest [{seg_t0:.2f},{seg_t1:.2f}) 안 멈춤 {len(inside)}개")
+                f"짧은 rest [{seg_t0:.2f},{seg_t1:.2f}) 안 저속 시작 {len(inside)}개")
     checks["C2"] = Check(
         "C2", "PASS" if not blink_fail else "FAIL",
-        (f"want 참 안 된 rest {blink_checked}구간에 멈춤 0")
+        (f"want 참 안 된 rest {blink_checked}구간에 저속 시작 0")
         if not blink_fail else "; ".join(blink_fail[:5]))
 
-    # ── C3 멈춤 맞춤 ─────────────────────────────────────────────────────────
+    # ── C3 저속 시작 맞춤(v0.5: 시드 재시도 없음) ─────────────────────────────
     c3_problems = []
-    retry_note = 0
-
-    def c3_window_end(e):
-        # 기대 시각 근처에 거부 로그가 있으면(시드 재료 늦음) 재시도 간격 1 s × 2 + 여유까지 허용
-        if any(e - TICK_TOL_S <= rj <= e + WAKE_TOL_S + 1e-6 for rj in ev["rejects"]):
-            return e + 2.0 + WAKE_TOL_S
-        return e + WAKE_TOL_S
     for e in exp_pauses:
-        end = c3_window_end(e)
-        hits = [p for p in pauses if e - TICK_TOL_S <= p <= end + 1e-6]
-        if hits and end > e + WAKE_TOL_S and hits[0] > e + WAKE_TOL_S:
-            retry_note += 1
+        hits = [p for p in pauses if e - TICK_TOL_S <= p <= e + WAKE_TOL_S + 1e-6]
         if len(hits) != 1:
-            c3_problems.append(f"기대 {e:.2f} 창에 멈춤 {len(hits)}개")
+            c3_problems.append(f"기대 {e:.2f} 창에 저속 시작 {len(hits)}개")
     unmatched = []
     for p in pauses:
-        if not any(e - TICK_TOL_S <= p <= c3_window_end(e) + 1e-6 for e in exp_pauses):
+        if not any(e - TICK_TOL_S <= p <= e + WAKE_TOL_S + 1e-6 for e in exp_pauses):
             unmatched.append(p)
     if unmatched:
-        c3_problems.append("기대 없는 멈춤 " + ",".join(f"{p:.2f}" for p in unmatched[:5]))
+        c3_problems.append("기대 없는 저속 시작 " + ",".join(f"{p:.2f}" for p in unmatched[:5]))
     checks["C3"] = Check(
         "C3", "PASS" if not c3_problems else "FAIL",
-        f"기대 멈춤 {len(exp_pauses)}개, 실제 {len(pauses)}개 일치"
-        + (f" (그중 {retry_note}개는 시드 재료 늦어 거부 뒤 재시도로 멈춤)" if retry_note else "")
+        f"기대 저속 시작 {len(exp_pauses)}개, 실제 {len(pauses)}개 일치"
         if not c3_problems else "; ".join(c3_problems[:6]))
 
-    # ── C4 깸 맞춤 ───────────────────────────────────────────────────────────
+    # ── C4 저속 끝 맞춤 ──────────────────────────────────────────────────────
     c4_problems = []
     c4_checked = 0
     for p in pauses:
@@ -483,67 +459,64 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
         f, exp_why = fall
         hits = [(rt, rw) for rt, rw in resumes if f - TICK_TOL_S <= rt <= f + WAKE_TOL_S + 1e-6]
         if not hits:
-            c4_problems.append(f"내림 {f:.2f} 창에 재개 없음")
+            c4_problems.append(f"내림 {f:.2f} 창에 저속 끝 없음")
         elif not any(rw == exp_why for _, rw in hits):
             got = ",".join(rw for _, rw in hits)
             c4_problems.append(f"내림 {f:.2f} 까닭 기대={exp_why} 실제={got}")
     checks["C4"] = Check(
         "C4", "PASS" if not c4_problems else "FAIL",
-        f"멈춤 뒤 내림 {c4_checked}개 재개 시각·까닭 일치"
+        f"저속 시작 뒤 내림 {c4_checked}개 저속 끝 시각·까닭 일치"
         if not c4_problems else "; ".join(c4_problems[:6]))
 
-    # ── C5 깸→해 ─────────────────────────────────────────────────────────────
-    vals = [v for _, v in dawns if not math.isnan(v)]
-    if vals:
-        med = statistics.median(vals)
-        p90 = percentile_nearest(vals, 0.9)
-        mx = max(vals)
-        c5_sum = (f"n={len(vals)} 중앙값={med:.2f}s p90={p90:.2f}s 최대={mx:.2f}s"
-                  + (" (정지: 최대≤2.0s)" if stationary else ""))
-        if stationary:
-            c5_v = "PASS" if mx <= 2.0 else "FAIL"
-            if c5_v == "FAIL":
-                c5_sum += " — 최대 2.0s 초과"
-        else:
-            c5_v = "INFO"
-    else:
-        c5_sum = "다시 섬 기록 없음"
-        if stationary:
-            c5_v = "PASS" if not pauses else "FAIL"
-        else:
-            c5_v = "INFO"
-    if lift_mode and c5_v == "FAIL":
-        c5_v, c5_sum = "INFO", c5_sum + " — 들림 장면: 들린 동안 일부러 보류하므로 C10 이 판정"
-    checks["C5"] = Check("C5", c5_v, c5_sum)
+    # ── C5 깸→해 (v0.5 전용 아님) ────────────────────────────────────────────
+    checks["C5"] = Check("C5", "INFO", "v0.5 에서는 재초기화 없음")
 
     # ── C6 좌표 이어짐 ────────────────────────────────────────────────────────
     gaps = []
     for i in range(len(tum) - 1):
         dt = tum[i + 1][0] - tum[i][0]
-        if dt > 0.5:
+        if dt > 1.5:
             a, b = tum[i], tum[i + 1]
             dpos = math.sqrt((b[1] - a[1]) ** 2 + (b[2] - a[2]) ** 2 + (b[3] - a[3]) ** 2)
             y1 = yaw_deg(a[4], a[5], a[6], a[7])
             y2 = yaw_deg(b[4], b[5], b[6], b[7])
             dyaw = wrap_deg(y2 - y1)
             gaps.append((a[0], b[0], dt, dpos, dyaw))
+    # 연속 두 줄 사이 위치 차 최대 — 1 Hz 출력에서도 이어짐을 직접 본다.
+    consec_max_pos = 0.0
+    consec_pair = None
+    for i in range(len(tum) - 1):
+        a, b = tum[i], tum[i + 1]
+        dpos = math.sqrt((b[1] - a[1]) ** 2 + (b[2] - a[2]) ** 2 + (b[3] - a[3]) ** 2)
+        if dpos > consec_max_pos:
+            consec_max_pos = dpos
+            consec_pair = (a[0], b[0])
     if gaps:
         max_pos = max(g[3] for g in gaps)
         max_yaw = max(g[4] for g in gaps)
-        c6_sum = (f"틈 {len(gaps)}개(실제 멈춤 {len(pauses)}개), "
-                  f"최대 위치차 {max_pos:.3f}m·yaw차 {max_yaw:.2f}°")
+        c6_sum = (f"틈(>1.5s) {len(gaps)}개(저속 시작 {len(pauses)}개), "
+                  f"최대 위치차 {max_pos:.3f}m·yaw차 {max_yaw:.2f}°, "
+                  f"연속 두 줄 최대 위치차 {consec_max_pos:.3f}m")
         if stationary:
-            ok = all(g[3] < 0.05 and g[4] < 1.0 for g in gaps)
-            c6_v = "PASS" if ok else "FAIL"
-            if not ok:
+            ok_gap = all(g[3] < 0.05 and g[4] < 1.0 for g in gaps)
+            ok_consec = consec_max_pos < 0.05
+            c6_v = "PASS" if (ok_gap and ok_consec) else "FAIL"
+            if not ok_gap:
                 bad = [g for g in gaps if not (g[3] < 0.05 and g[4] < 1.0)]
-                c6_sum += f" — 기준 넘음 {len(bad)}개(첫 {bad[0][0]:.2f}: " \
+                c6_sum += f" — 틈 기준 넘음 {len(bad)}개(첫 {bad[0][0]:.2f}: " \
                           f"{bad[0][3]:.3f}m/{bad[0][4]:.2f}°)"
+            if not ok_consec:
+                c6_sum += f" — 연속 줄 기준 넘음(첫 {consec_pair[0]:.2f}: {consec_max_pos:.3f}m)"
         else:
             c6_v = "INFO"
     else:
-        c6_sum = f"틈 없음(실제 멈춤 {len(pauses)}개)"
-        c6_v = "PASS" if stationary else "INFO"
+        c6_sum = (f"틈(>1.5s) 없음(저속 시작 {len(pauses)}개), "
+                  f"연속 두 줄 최대 위치차 {consec_max_pos:.3f}m")
+        if stationary and consec_max_pos >= 0.05:
+            c6_v = "FAIL"
+            c6_sum += f" — 연속 줄 기준 넘음(첫 {consec_pair[0]:.2f}: {consec_max_pos:.3f}m)"
+        else:
+            c6_v = "PASS" if stationary else "INFO"
     checks["C6"] = Check("C6", c6_v, c6_sum)
 
     # ── C7 메모리 ─────────────────────────────────────────────────────────────
@@ -624,51 +597,12 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
     checks["C9"] = Check(
         "C9", "INFO",
         f"[REBOOT-SEED] 까닭=rest 외 {ev['reboot_non_rest']}줄, "
-        f"system reboot {ev['system_reboot']}줄")
+        f"system reboot {ev['system_reboot']}줄 (v0.5 에서는 재초기화 없음)")
 
     # ── C10 들림 장면 (들림 csv 줄이 있을 때만) ───────────────────────────────
     lift_periods = parse_lift_periods(inject_path)
     if lift_periods:
-        c10_problems = []
-        c10_parts = []
-        for lp in lift_periods:
-            start, end, D = lp["start"], lp["end"], lp["D"]
-            wake = None
-            cand = [r for r, _ in resumes if abs(r - start) <= 3.0]
-            if cand:
-                wake = min(cand, key=lambda r: abs(r - start))
-            else:
-                candf = [f for f, _ in falls if abs(f - start) <= 3.0]
-                if candf:
-                    wake = min(candf, key=lambda f: abs(f - start))
-                else:
-                    wake = start
-            first = None
-            for t, _ in dawns:
-                if t >= wake - 1e-6:
-                    first = t
-                    break
-            if D < lift_hold_max:
-                lo, hi = end, end + 3.0
-                tag = f"D={D:g} [{end:.1f}+3s]"
-            else:
-                lo, hi = wake + lift_hold_max, wake + lift_hold_max + 3.0
-                tag = f"D={D:g} 상한{wake + lift_hold_max:.1f}+3s"
-            if first is None:
-                c10_problems.append(f"{tag}: 깸 {wake:.2f} 뒤 다시 섬 없음")
-            elif not (lo - 1e-6 <= first <= hi + 1e-6):
-                c10_problems.append(
-                    f"{tag}: 첫 다시 섬 {first:.2f} 이 [{lo:.2f},{hi:.2f}] 밖")
-            forbid_end = min(end, wake + lift_hold_max)
-            inside = [t for t, _ in dawns
-                      if start - 1e-6 <= t < forbid_end - 1e-9]
-            if inside:
-                c10_problems.append(
-                    f"{tag}: 들린 동안 다시 섬 {len(inside)}개(첫 {inside[0]:.2f})")
-            c10_parts.append(f"{tag}->{first:.2f}" if first is not None else f"{tag}->없음")
-        checks["C10"] = Check(
-            "C10", "PASS" if not c10_problems else "FAIL",
-            "; ".join(c10_problems[:6]) if c10_problems else "들림 " + ", ".join(c10_parts))
+        checks["C10"] = Check("C10", "INFO", "v0.5 에서는 재초기화 없음")
 
     return checks
 
@@ -692,10 +626,10 @@ def render_report(checks, header_lines=None):
 def build_header(events, exp_pauses, rises, falls):
     return [
         f"- 노드 로그 끝: {events['log_end']:.2f}",
-        f"- 기대 멈춤(오름) {len(exp_pauses)}개 / want 오름 {len(rises)}개 / "
-        f"want 내림 {len(falls)}개 / 실제 멈춤 {len(events['pauses'])}개 / "
-        f"실제 재개 {len(events['resumes'])}개 / 다시 섬 {len(events['dawns'])}개",
-        f"- 거부 로그 {len(events['rejects'])}줄(60 s 스로틀 — 참고)",
+        f"- 기대 저속 시작(오름) {len(exp_pauses)}개 / want 오름 {len(rises)}개 / "
+        f"want 내림 {len(falls)}개 / 실제 저속 시작 {len(events['pauses'])}개 / "
+        f"실제 저속 끝 {len(events['resumes'])}개",
+        "- v0.5: 재초기화 없음(깸→해·들림·시드 재시도 판정은 INFO)",
     ]
 
 

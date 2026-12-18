@@ -65,40 +65,18 @@ class Gate
 public:
     void setParams(const Params &p) { p_ = p; }
 
-    // [SW1-2304] 쉬기에서 깬 세션에만 쓰는 엄격 모드(설계 §2.5). on=true 면 start_t 부터
-    //   wait_max_s 동안 imu_still=false 표본은 정지 실증·FALLBACK 모두 보류한다.
-    void setStrict(bool on, double start_t, double wait_max_s)
-    {
-        strict_on_        = on;
-        strict_start_t_   = start_t;
-        strict_wait_max_s_ = wait_max_s;
-    }
-    bool strictActive() const { return strict_on_; }
-    // 들림 상태인 동안 대기 시계를 지금 자료 시각으로 다시 시작한다(엄격 모드가 켜져 있을 때만).
-    void restartStrictClock(double t)
-    {
-        if (strict_on_)
-            strict_start_t_ = t;
-    }
-
-    // 엄격 모드: 정지 표본은 wheel_still && leg_stable && imu_still 일 때만 세고,
-    //   조기·예산 FALLBACK 도 imu_still 이 아니면 보류한다.
-    //   t - start_t > wait_max_s 면 엄격 모드를 풀고 원래 규칙대로 간다(무한 대기 방지).
-    void onSample(bool wheel_still, bool leg_stable, bool imu_still, double t)
+    // IMU 표본 1개당 1회 호출. wheel_still/leg_stable = 호출측 기존 판정(R4).
+    void onSample(bool wheel_still, bool leg_stable)
     {
         if (p_.still_samples <= 0)
             return;  // 비활성 — verdict()가 항상 READY
         if (ready_)
             return;  // READY는 종착 상태(정상 init 또는 재정렬 신호 후 소비 완료)
-        if (strict_on_ && (t - strict_start_t_) > strict_wait_max_s_)
-            strict_on_ = false;
-        const bool strict = strict_on_;
 
         ++total_;
 
         // 1·2단 카운터 — 움직임 관측 시 오염 창 폐기(둘 다 리셋)
-        const bool still = wheel_still && leg_stable && (!strict || imu_still);
-        if (still)
+        if (wheel_still && leg_stable)
         {
             ++still_streak_;
             if (still_streak_ > p_.still_samples)
@@ -121,22 +99,11 @@ public:
         }
         if (!fell_back_)
         {
-            // 엄격 모드에서 IMU 가 안 정지면 저신뢰 초기화(FALLBACK)도 보류(설계 §2.5)
-            if (!(strict && !imu_still))
-            {
-                const bool early  = p_.moving_samples > 0 && moving_streak_ >= p_.moving_samples;
-                const bool budget = p_.budget_samples > 0 && total_ >= p_.budget_samples;
-                if (early || budget)
-                    fell_back_ = true;
-            }
+            const bool early  = p_.moving_samples > 0 && moving_streak_ >= p_.moving_samples;
+            const bool budget = p_.budget_samples > 0 && total_ >= p_.budget_samples;
+            if (early || budget)
+                fell_back_ = true;
         }
-    }
-
-    // IMU 표본 1개당 1회 호출. wheel_still/leg_stable = 호출측 기존 판정(R4).
-    // 엄격 모드가 꺼져 있으면 아래 위임은 예전 동작과 같다(imu_still 은 무시됨).
-    void onSample(bool wheel_still, bool leg_stable)
-    {
-        onSample(wheel_still, leg_stable, true, strict_start_t_);
     }
 
     Verdict verdict() const
@@ -157,9 +124,6 @@ public:
     {
         still_streak_ = imu_collected_ = moving_streak_ = total_ = 0;
         ready_ = fell_back_ = false;
-        strict_on_ = false;
-        strict_start_t_ = 0.0;
-        strict_wait_max_s_ = 0.0;
     }
 
     // 진단 로그용
@@ -175,10 +139,6 @@ private:
     int  total_ = 0;          // 예산 폴백: 게이트 시작 후 총 관측 표본 수
     bool ready_ = false;
     bool fell_back_ = false;
-    // [SW1-2304] 엄격 모드 상태 — 기본 꺼짐(기존 동작 불변)
-    bool   strict_on_ = false;
-    double strict_start_t_ = 0.0;
-    double strict_wait_max_s_ = 0.0;
 };
 
 }  // namespace warmup_init_gate

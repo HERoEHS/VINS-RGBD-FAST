@@ -21,7 +21,8 @@ class FrontendRateLimiter
     }
 
     // 이 프레임을 받을지. false = 건너뜀(받은 수 그대로), true = 받음(받은 수 +1).
-    bool admit(double t, int max_hz)
+    // max_hz 는 1.0·0.5 Hz 같은 저속 상한을 받도록 실수다.
+    bool admit(double t, double max_hz)
     {
         if (std::round(rate(t)) > max_hz)
             return false;

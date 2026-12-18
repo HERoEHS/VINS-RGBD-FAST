@@ -1,4 +1,4 @@
-# 쉬기 멈춤 무작위 재생 시험 도구 단위 시험(ROS 없음) — Decider·분석기 C1~C4·C6·주입기 일정.
+# 쉬기 저속 유지(v0.5) 무작위 재생 시험 도구 단위 시험(ROS 없음) — Decider·분석기 C1~C4·C6·주입기 일정.
 # 실행: cd R && python3 -m pytest scripts/tests/test_rest_toggle_eval.py -q
 import json
 import math
@@ -18,11 +18,11 @@ import rest_toggle_injector as inj  # noqa: E402
 
 INJECTOR = os.path.join(EVAL_DIR, "rest_toggle_injector.py")
 
-# ── RestPauseDecider (rest_pause.h gtest 와 같은 장면) ─────────────────────────
+# ── RestDecider (rest_slow.h gtest 와 같은 장면) ─────────────────────────
 
 
 def test_decider_never_received_is_false():
-    d = ev.RestPauseDecider()
+    d = ev.RestDecider()
     for i in range(50):
         assert d.update(0.2 * i, False, False, 0.0) is False
     d.reset()
@@ -30,7 +30,7 @@ def test_decider_never_received_is_false():
 
 
 def test_decider_hold_two_seconds_before_true():
-    d = ev.RestPauseDecider()
+    d = ev.RestDecider()
     for i in range(9):
         t = 0.25 * i
         w = d.update(t, True, True, t)
@@ -41,7 +41,7 @@ def test_decider_hold_two_seconds_before_true():
 
 
 def test_decider_awake_resets_immediately():
-    d = ev.RestPauseDecider()
+    d = ev.RestDecider()
     for i in range(11):
         d.update(0.25 * i, True, True, 0.25 * i)
     assert d.want is True
@@ -54,7 +54,7 @@ def test_decider_awake_resets_immediately():
 
 
 def test_decider_stale_resets_immediately():
-    d = ev.RestPauseDecider()
+    d = ev.RestDecider()
     for i in range(11):
         d.update(0.25 * i, True, True, 0.25 * i)
     assert d.want is True
@@ -67,7 +67,7 @@ def test_decider_stale_resets_immediately():
 
 
 def test_decider_alternating_never_pauses():
-    d = ev.RestPauseDecider()
+    d = ev.RestDecider()
     for i in range(200):
         t = 0.1 * i
         assert d.update(t, (i % 2) == 0, True, t) is False
@@ -110,31 +110,21 @@ def _inject_csv(extra_rest=None):
     return "\n".join(lines) + "\n"
 
 
-def _log_text(dawn=True, pause2=None, resume_t=None):
+def _log_text(pause2=None, resume_t=None):
     lines = [
         "[INFO] [990.000000] [vins_init_diag]: [INIT-DIAG] init끝 세션#1 t=10.000 경로=static",
     ]
     pause_t = BASE + 3.1
     lines.append(
-        f"[INFO] [{pause_t:.6f}] [vins_estimator]: "
-        "[REST-PAUSE] 멈춤 시드=앵커 나이 1.0 s (0.000, 0.000, 0.0deg)")
+        f"[INFO] [{pause_t:.6f}] [vins_estimator]: [REST-SLOW] 저속 시작 1.0 Hz")
     r = BASE + 5.1 if resume_t is None else BASE + resume_t
     lines.append(
-        f"[INFO] [{r:.6f}] [vins_estimator]: [REST-PAUSE] 재개 쉰 4.0 s 까닭=awake")
-    lines.append(
-        "[INFO] [1006.000000] [vins_init_diag]: "
-        "[INIT-DIAG] init끝 세션#2 t=101.000 경로=static")
-    if dawn:
-        lines.append(
-            "[INFO] [1008.000000] [vins_rest_pause]: "
-            "[REST-PAUSE] 다시 섬 깸→해 1.50 s 경로=static")
-    lines.append(
-        "[INFO] [1012.000000] [vins_estimator]: "
-        "[REBOOT-SEED] t=101.000 시드 캡처(앵커): (0.0, 0.0, 0.0) yaw=0.0deg 까닭=rest")
+        f"[INFO] [{r:.6f}] [vins_estimator]: "
+        "[REST-SLOW] 저속 끝 쉰 2.0 s 까닭=awake")
     if pause2 is not None:
         lines.append(
             f"[INFO] [{BASE + pause2:.6f}] [vins_estimator]: "
-            "[REST-PAUSE] 멈춤 시드=앵커 나이 1.0 s (0.000, 0.000, 0.0deg)")
+            "[REST-SLOW] 저속 시작 1.0 Hz")
     lines.append("[INFO] [1030.000000] [vins_estimator]: end")
     return "\n".join(lines) + "\n"
 
@@ -171,16 +161,18 @@ def _make_case(tmp_path, inject_text=None, log_text=None, tum_text=None,
 
 def test_all_core_checks_pass(tmp_path):
     res = _make_case(tmp_path)
-    for key in ("C1", "C2", "C3", "C4", "C5", "C6"):
+    for key in ("C1", "C2", "C3", "C4", "C6"):
         assert res[key].verdict == "PASS", (key, res[key].summary)
+    assert res["C5"].verdict == "INFO"
+    assert "v0.5" in res["C5"].summary
 
 
-def test_c1_fail_when_no_dawn_after_resume(tmp_path):
-    res = _make_case(tmp_path, log_text=_log_text(dawn=False))
-    assert res["C1"].verdict == "FAIL"
+def test_c1_passes_without_dawn(tmp_path):
+    res = _make_case(tmp_path)
+    assert res["C1"].verdict == "PASS"
 
 
-def test_c2_fail_when_blink_rest_pauses(tmp_path):
+def test_c2_fail_when_blink_rest_enters_slow(tmp_path):
     inj_text = _inject_csv(extra_rest=(16.0, 1.0))
     res = _make_case(tmp_path, inject_text=inj_text, log_text=_log_text(pause2=16.3))
     assert res["C2"].verdict == "FAIL"
@@ -194,6 +186,16 @@ def test_c4_fail_on_late_resume(tmp_path):
 def test_c6_fail_on_point_two_meter_jump(tmp_path):
     res = _make_case(tmp_path, tum_text=_tum_text(jump=True))
     assert res["C6"].verdict == "FAIL"
+    assert "연속" in res["C6"].summary or "틈" in res["C6"].summary
+
+
+def test_c6_accepts_one_hz_output_spacing(tmp_path):
+    lines = []
+    for i in range(12):
+        lines.append(f"{float(i):.9f} 0.000000 0.000000 0.000000 0.0 0.0 0.0 1.0")
+    res = _make_case(tmp_path, tum_text="\n".join(lines) + "\n")
+    assert res["C6"].verdict == "PASS", res["C6"].summary
+    assert "틈(>1.5s) 없음" in res["C6"].summary
 
 
 # ── 주입기 --plan-only 일정 ────────────────────────────────────────────────────
@@ -307,39 +309,27 @@ def _lift_inject_csv(D=3.0, lift_start=BASE + 9.0):
     return "\n".join(lines) + "\n"
 
 
-def _lift_log_text(lift_start, resume_t, dawn_t):
+def _lift_log_text(lift_start, resume_t):
     lines = [
         "[INFO] [990.000000] [vins_init_diag]: [INIT-DIAG] init끝 세션#1 t=10.000 경로=static",
-        f"[INFO] [{BASE + 3.1:.6f}] [vins_estimator]: "
-        "[REST-PAUSE] 멈춤 시드=앵커 나이 1.0 s (0.000, 0.000, 0.0deg)",
-        f"[INFO] [{resume_t:.6f}] [vins_estimator]: [REST-PAUSE] 재개 쉰 8.0 s 까닭=awake",
-        f"[INFO] [{dawn_t:.6f}] [vins_rest_pause]: "
-        "[REST-PAUSE] 다시 섬 깸→해 1.50 s(자료) 벽 1.50 s 경로=static",
+        f"[INFO] [{BASE + 3.1:.6f}] [vins_estimator]: [REST-SLOW] 저속 시작 1.0 Hz",
+        f"[INFO] [{resume_t:.6f}] [vins_estimator]: "
+        "[REST-SLOW] 저속 끝 쉰 8.0 s 까닭=awake",
         "[INFO] [1100.000000] [vins_estimator]: end",
     ]
     return "\n".join(lines) + "\n"
 
 
-def _lift_case(tmp_path, dawn_t, D=3.0):
+def _lift_case(tmp_path, D=3.0):
     lift_start = BASE + 9.0
     inj_p = _write(tmp_path / "inject.csv", _lift_inject_csv(D=D, lift_start=lift_start))
-    log_p = _write(tmp_path / "node.log",
-                   _lift_log_text(lift_start, lift_start + 0.1, dawn_t))
+    log_p = _write(tmp_path / "node.log", _lift_log_text(lift_start, lift_start + 0.1))
     tum_p = _write(tmp_path / "out.tum", _tum_text())
     proc_p = _write(tmp_path / "proc.csv", _proc_text())
     return ev.analyze(log_p, inj_p, tum_p, proc_p, stationary=True, bag_duration=11.0)
 
 
-def test_c10_pass_when_dawn_after_grounded(tmp_path):
-    res = _lift_case(tmp_path, dawn_t=BASE + 12.5)
-    assert res["C10"].verdict == "PASS", res["C10"].summary
-
-
-def test_c10_fail_when_dawn_while_lifted(tmp_path):
-    res = _lift_case(tmp_path, dawn_t=BASE + 10.0)
-    assert res["C10"].verdict == "FAIL", res["C10"].summary
-
-
-def test_c10_fail_when_dawn_too_late(tmp_path):
-    res = _lift_case(tmp_path, dawn_t=BASE + 15.0)
-    assert res["C10"].verdict == "FAIL", res["C10"].summary
+def test_c10_is_info_in_v05(tmp_path):
+    res = _lift_case(tmp_path, D=3.0)
+    assert res["C10"].verdict == "INFO", res["C10"].summary
+    assert "v0.5" in res["C10"].summary
