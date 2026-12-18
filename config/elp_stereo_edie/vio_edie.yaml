@@ -521,8 +521,10 @@ warmup_gate_budget_samples: 3000
 # ================================================================
 # [SW1-2304] 충전 중 쉬기(v0.5) — 쉬는 동안 받기 상한만 낮춰 상태를 유지(재초기화 없음)
 #   설계: ~/ros2_ws/bag/analysis/vins_rest_pause_20261217/DESIGN_v0.5.md §2
-#   기본 0 = 지금 동작 그대로. 스위치를 켜야 아래 값이 쓰인다.
-#   rest_slow_enable: 0 끔(기본), 1 켬 — rest 신호가 2 s 연속이고 해가 서 있으면 받기 상한을 rest_slow_hz 로.
+#   ★12-18 기본 1(켬, 사용자 결정): 4호기 쉼 VINS CPU 60.4 % → 24.1 %, 위치 6.3 mm/29분·재시작 0·깸 0.23 s.
+#   그때 본 yaw 흔들림(깬 뒤 +18°)은 저속이 아니라 정지 yaw 래칫 가드 탓으로 밝혀져 가드를 껐다(still_cum_yaw_max_deg 0,
+#   PC 재생 저속 켬+가드 끔 5.5분 −0.38°). 0 으로 두면 저속 없이 평소대로.
+#   rest_slow_enable: 0 끔, 1 켬(기본) — rest 신호가 2 s 연속이고 해가 서 있으면 받기 상한을 rest_slow_hz 로.
 #   rest_slow_topic: mind 가 내는 std_msgs/String "rest"/"awake" 토픽.
 #   rest_slow_stale_s: 마지막 rest 신호가 이보다 오래되면 끊김으로 본다 [s].
 #   rest_slow_enter_hold_s: rest 가 이만큼 연속이어야 쉰다 [s].
@@ -531,7 +533,7 @@ warmup_gate_budget_samples: 3000
 #   rest_slow_init_grace_s: 해가 선 뒤 이만큼은 쉬는 중이어도 평소 주기 [s] — 쉬는 중 VINS 가 스스로 재부팅한 뒤
 #     막 선 상태를 10 Hz 로 수렴시키려고. INITIAL(해 없음)이면 늘 평소 주기.
 # ================================================================
-rest_slow_enable: 0
+rest_slow_enable: 1
 rest_slow_topic: "/edie/system/rest_mode"
 rest_slow_stale_s: 2.0
 rest_slow_enter_hold_s: 2.0
