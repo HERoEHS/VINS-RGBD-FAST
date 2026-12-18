@@ -359,3 +359,33 @@ def test_main_exit_nonzero_when_any_fail(tmp_path, capsys):
     args = _main_args(tmp_path, log_text=_log_text(resume_t=6.2))  # C4 FAIL 장면
     assert ev.main(args) == ev.EXIT_FAIL != 0
     assert "FAIL: C4" in capsys.readouterr().err
+
+
+def test_main_exit_nonzero_when_injector_sent_nothing(tmp_path, capsys):
+    # 주입기가 죽어 rest 를 한 번도 안 쐈으면 다른 검사가 PASS 여도 통과로 두지 않는다(critic)
+    args = _main_args(tmp_path)
+    args[3] = _write(tmp_path / "empty_inject.csv", "")
+    assert ev.main(args) == ev.EXIT_FAIL
+    assert "INJECT" in capsys.readouterr().err
+
+
+def test_c1_fail_on_empty_tum_without_bag_length(tmp_path):
+    d = tmp_path
+    res = ev.analyze(_write(d / "node.log", _log_text()), _write(d / "inject.csv", _inject_csv()),
+                     _write(d / "out.tum", ""), _write(d / "proc.csv", _proc_text()),
+                     stationary=True, bag_duration=None)
+    assert res["C1"].verdict == "FAIL" and "TUM 비어 있음" in res["C1"].summary
+
+
+@pytest.mark.parametrize("key", ["C1", "C2", "C3", "C4", "C6", "C7", "C8"])
+def test_main_exit_nonzero_for_fail_in_any_check(tmp_path, monkeypatch, key):
+    # 어느 검사의 FAIL 이든 종료 코드로 나와야 한다(C4 한 장면만 보던 시험을 넓힘)
+    real = ev.analyze
+
+    def fake(*a, **k):
+        res = real(*a, **k)
+        res[key] = ev.Check(key, "FAIL", "시험용 FAIL")
+        return res
+
+    monkeypatch.setattr(ev, "analyze", fake)
+    assert ev.main(_main_args(tmp_path)) == ev.EXIT_FAIL

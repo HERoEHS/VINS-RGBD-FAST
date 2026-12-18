@@ -392,18 +392,17 @@ def analyze(log_path, inject_path, tum_path, proc_path, stationary=False,
     tum_note = ""
     # bag 끝(센서 시각)은 metadata 의 시작+길이로 받는 게 맞다 — TUM 첫 줄은 초기화가 끝난 뒤라
     #   "TUM 첫 시각 + 길이" 는 초기화 시간만큼 늦게 잡혀 거짓 FAIL 을 낸다(bag_end 없을 때만 대신 씀).
-    if (bag_end is not None) or (bag_duration is not None and bag_duration > 0):
-        if not tum:
-            c1_problems.append("TUM 비어 있음")
-        else:
-            tum_first, tum_last = tum[0][0], tum[-1][0]
-            if bag_end is None:
-                bag_end = tum_first + bag_duration
-            diff = tum_last - bag_end
-            if abs(diff) > 3.0:
-                c1_problems.append(
-                    f"TUM 마지막 {tum_last:.2f} 이 bag 끝 {bag_end:.2f} 에서 {diff:+.2f}s")
-            tum_note = f", TUM끝-bag끝={diff:+.2f}s"
+    if not tum:  # 길이 옵션이 없어도 VINS 출력이 0줄이면 시험이 안 돈 것(critic: 빈 입력이 PASS 로 새지 않게)
+        c1_problems.append("TUM 비어 있음")
+    elif (bag_end is not None) or (bag_duration is not None and bag_duration > 0):
+        tum_first, tum_last = tum[0][0], tum[-1][0]
+        if bag_end is None:
+            bag_end = tum_first + bag_duration
+        diff = tum_last - bag_end
+        if abs(diff) > 3.0:
+            c1_problems.append(
+                f"TUM 마지막 {tum_last:.2f} 이 bag 끝 {bag_end:.2f} 에서 {diff:+.2f}s")
+        tum_note = f", TUM끝-bag끝={diff:+.2f}s"
     checks["C1"] = Check(
         "C1", "PASS" if not c1_problems else "FAIL",
         ("교착·crash 0(v0.5 재초기화 없음)" + tum_note)
@@ -671,8 +670,10 @@ def main(argv=None):
         with open(args.report, "w", encoding="utf-8") as f:
             f.write(text)
     # 자동 회귀에서 FAIL 이 성공으로 묻히지 않게 종료 코드로 알린다(PR #19 리뷰 P2):
-    #   0 = FAIL 없음(PASS·INFO 만), 1 = FAIL 하나 이상, 2 = 인자 오류(argparse)
+    #   0 = FAIL 없음(PASS·INFO 만), 1 = FAIL 하나 이상(파이썬 예외로 죽어도 1), 2 = 인자 오류(argparse)
     failed = [k for k, c in checks.items() if c.verdict == "FAIL"]
+    if not publishes:  # 주입기가 죽어 rest 를 한 번도 안 쐈으면 시험이 안 돈 것 — 통과로 두지 않는다
+        failed.append("INJECT")
     if failed:
         sys.stderr.write("FAIL: " + ", ".join(sorted(failed)) + "\n")
         return EXIT_FAIL
