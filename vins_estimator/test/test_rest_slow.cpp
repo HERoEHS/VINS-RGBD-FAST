@@ -75,19 +75,91 @@ TEST(RestDecider, AlternatingRestAwakeNeverPauses)
 }
 
 // ── ② 실효 주기 진리표 (8칸) ────────────────────────────────────────────────
-TEST(RestSlowEffectiveHz, TruthTable)
+TEST(RestSlowWanted, TruthTableWithGrace)
 {
-    const double normal = 15.0;
-    const double slow   = 1.0;
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(false, false, false, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(false, false, true, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(false, true, false, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(false, true, true, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(true, false, false, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(true, false, true, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(true, true, false, normal, slow), normal);
-    EXPECT_DOUBLE_EQ(rest_slow::RestSlowEffectiveHz(true, true, true, normal, slow), slow);
+    using rest_slow::RestSlowWanted;
+    EXPECT_TRUE(RestSlowWanted(true, true, true, 10.0, 5.0));
+    EXPECT_FALSE(RestSlowWanted(false, true, true, 10.0, 5.0));  // 스위치 꺼짐
+    EXPECT_FALSE(RestSlowWanted(true, false, true, 10.0, 5.0));  // 안 쉼
+    EXPECT_FALSE(RestSlowWanted(true, true, false, 10.0, 5.0));  // 해 없음(INITIAL)
+    EXPECT_FALSE(RestSlowWanted(true, true, true, 4.9, 5.0));    // 막 섰음 — 유예
+    EXPECT_TRUE(RestSlowWanted(true, true, true, 5.0, 5.0));
 }
+
+// 15 Hz 영상에서 1.0 Hz 간격 문은 정확히 1 장/s(평균식 제한기는 1.5 장/s 였다)
+TEST(SlowIntervalAdmit, OneHzFromFifteenHzIsOnePerSecond)
+{
+    double last = 0.0;
+    int    admitted = 0;
+    for (int i = 0; i < 150; ++i)  // 10 s
+    {
+        const double t = 100.0 + i / 15.0;
+        if (rest_slow::SlowIntervalAdmit(t, last, 1.0))
+        {
+            last = t;
+            ++admitted;
+        }
+    }
+    EXPECT_GE(admitted, 10);
+    EXPECT_LE(admitted, 11);
+}
+
+TEST(SlowIntervalAdmit, HalfHzAndEdges)
+{
+    double last = 0.0;
+    int    admitted = 0;
+    for (int i = 0; i < 300; ++i)  // 20 s
+    {
+        const double t = 100.0 + i / 15.0;
+        if (rest_slow::SlowIntervalAdmit(t, last, 0.5))
+        {
+            last = t;
+            ++admitted;
+        }
+    }
+    EXPECT_GE(admitted, 10);
+    EXPECT_LE(admitted, 11);
+    EXPECT_TRUE(rest_slow::SlowIntervalAdmit(5.0, 0.0, 1.0));   // 처음
+    EXPECT_TRUE(rest_slow::SlowIntervalAdmit(5.0, 9.0, 1.0));   // 시각 역행
+    EXPECT_FALSE(rest_slow::SlowIntervalAdmit(9.5, 9.0, 1.0));  // 0.5 s 뿐
+}
+
+// 특징 0 개 장 뒤에 평균식 제한기를 다시 잡아도 간격 문은 영향을 받지 않는다(어두운 방 충전) — 간격 문은
+//   제한기 상태를 안 보므로 마지막 받은 시각만 지키면 1 장/s 그대로.
+TEST(SlowIntervalAdmit, IndependentOfRateLimiterRestart)
+{
+    FrontendRateLimiter lim;
+    double last = 0.0;
+    int    admitted = 0;
+    lim.restart(100.0);
+    for (int i = 1; i < 150; ++i)
+    {
+        const double t = 100.0 + i / 15.0;
+        if (rest_slow::SlowIntervalAdmit(t, last, 1.0))
+        {
+            last = t;
+            ++admitted;
+            lim.restart(t);  // nodelet 의 특징 0 개 길 흉내
+        }
+    }
+    EXPECT_LE(admitted, 11);
+}
+
+TEST(SanitizeRestSlowHz, RejectsNonPositiveAndTooHigh)
+{
+    bool fixed = false;
+    EXPECT_DOUBLE_EQ(rest_slow::SanitizeRestSlowHz(1.0, 15.0, &fixed), 1.0);
+    EXPECT_FALSE(fixed);
+    EXPECT_DOUBLE_EQ(rest_slow::SanitizeRestSlowHz(0.5, 15.0, &fixed), 0.5);
+    EXPECT_FALSE(fixed);
+    EXPECT_DOUBLE_EQ(rest_slow::SanitizeRestSlowHz(0.0, 15.0, &fixed), 1.0);
+    EXPECT_TRUE(fixed);
+    EXPECT_DOUBLE_EQ(rest_slow::SanitizeRestSlowHz(-1.0, 15.0, &fixed), 1.0);
+    EXPECT_TRUE(fixed);
+    EXPECT_DOUBLE_EQ(rest_slow::SanitizeRestSlowHz(15.0, 15.0, &fixed), 1.0);
+    EXPECT_TRUE(fixed);
+}
+
 
 // ── ③ 제한기 계약: 모드 바뀔 때 restart 가 왜 필요한지 ─────────────────────
 namespace
@@ -101,7 +173,7 @@ int feed(FrontendRateLimiter &lim, double t0, double hz, int n, double max_hz)
 }
 }  // namespace
 
-TEST(RestSlowRateLimiter, RestartAtOneHzThenFifteenHzInputAdmitsAboutOnePerSecond)
+TEST(RestSlowRateLimiter, AverageLimiterAtOneHzActuallyAdmitsUpToOneAndHalfPerSecond)
 {
     FrontendRateLimiter lim;
     lim.restart(100.0);

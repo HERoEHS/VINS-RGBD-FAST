@@ -63,10 +63,33 @@ class RestDecider
 };
 
 // 쉬는 동안(enable ∧ want ∧ 해 섬)에만 받기 상한을 slow_hz 로 낮춘다.
-inline double RestSlowEffectiveHz(bool enable, bool want, bool nonlinear, double normal_hz,
-                                  double slow_hz)
+// 지금 저속으로 받을지. 해가 선 뒤 grace_s 동안은 평소 주기 — 막 초기화된 상태를 10 Hz 로 수렴시키려고
+//   (쉬는 중 VINS 가 스스로 재부팅한 뒤 곧바로 1 Hz 로 가면 수렴이 늦다, 코드 critic v0.5 열린 질문).
+inline bool RestSlowWanted(bool enable, bool want, bool nonlinear, double nonlinear_age_s,
+                           double grace_s)
 {
-    return (enable && want && nonlinear) ? slow_hz : normal_hz;
+    return enable && want && nonlinear && nonlinear_age_s >= grace_s;
+}
+
+// 저속 동안의 받기 판정 = "마지막으로 받은 장에서 1/hz 초가 지났나"(간격 문).
+//   평균식 제한기(FrontendRateLimiter)는 ① 반올림 때문에 1.0 이 실제 1.5 장/s 가 되고 ② 특징 0 개인 장에서
+//   기준을 새로 잡아(nodelet) 저속이 풀린다(어두운 방 충전) — 간격 문은 둘 다 없다.
+//   last_admit_t <= 0(처음)이거나 시각이 거꾸로 가면 받는다.
+inline bool SlowIntervalAdmit(double t, double last_admit_t, double hz)
+{
+    if (last_admit_t <= 0.0 || t < last_admit_t)
+        return true;
+    return (t - last_admit_t) >= (1.0 / hz) - 1e-6;
+}
+
+// rest_slow_hz 값 검사 — 0 이하·frontend_freq 이상이면 쓸모가 없거나 위험하다(음수면 0 장/s 로 트래커가 멈추고,
+//   저속 켜짐이면 끊김 검사가 도착한 장 기준이라 되살릴 장치도 없다). 그러면 1.0 으로 둔다.
+inline double SanitizeRestSlowHz(double hz, double frontend_freq, bool *fixed)
+{
+    const bool bad = !(hz > 0.0) || hz >= frontend_freq;
+    if (fixed)
+        *fixed = bad;
+    return bad ? 1.0 : hz;
 }
 
 }  // namespace rest_slow

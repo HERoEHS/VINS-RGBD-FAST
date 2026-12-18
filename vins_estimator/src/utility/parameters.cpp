@@ -3,6 +3,7 @@
 #include "output_dir.h"
 #include "hf_lag_gate.h"
 #include "lag_cap.h"
+#include "rest_slow.h"  // [SW1-2304] rest_slow_hz 값 검사
 
 #include <stdexcept>
 
@@ -114,6 +115,7 @@ std::string REST_SLOW_TOPIC         = "/edie/system/rest_mode";
 double      REST_SLOW_STALE_S       = 2.0;
 double      REST_SLOW_ENTER_HOLD_S  = 2.0;
 double      REST_SLOW_HZ            = 1.0;
+double      REST_SLOW_INIT_GRACE_S  = 5.0;
 
 // ===== 재초기화 pose 시드 계승 (SW1-1866 reboot-pose-seed) =====
 int    USE_REBOOT_POSE_SEED;
@@ -1029,10 +1031,22 @@ void readParameters(rclcpp::Node* node)
                                  ? 2.0 : (double)fsSettings["rest_slow_enter_hold_s"];
     REST_SLOW_HZ = fsSettings["rest_slow_hz"].empty()
                        ? 1.0 : (double)fsSettings["rest_slow_hz"];
+    {
+        // 0 이하면 쉬는 동안 0 장/s(트래커 멈춤 — 저속 켜짐이면 끊김 검사도 도착 장 기준이라 되살릴 장치가 없다),
+        //   frontend_freq 이상이면 줄이는 의미가 없다 → 경고하고 1.0 (preint_max_dt_s 검사와 같은 관행).
+        bool fixed = false;
+        const double raw = REST_SLOW_HZ;
+        REST_SLOW_HZ = rest_slow::SanitizeRestSlowHz(raw, FRONTEND_FREQ, &fixed);
+        if (fixed)
+            RCLCPP_WARN(node->get_logger(), "rest_slow_hz=%.3f 는 (0, frontend_freq=%d) 밖 — 1.0 으로 씀",
+                        raw, FRONTEND_FREQ);
+    }
+    REST_SLOW_INIT_GRACE_S = fsSettings["rest_slow_init_grace_s"].empty()
+                                 ? 5.0 : (double)fsSettings["rest_slow_init_grace_s"];
     RCLCPP_INFO(node->get_logger(),
-                "REST_SLOW: %s topic=%s stale=%.2fs hold=%.2fs hz=%.2f",
+                "REST_SLOW: %s topic=%s stale=%.2fs hold=%.2fs hz=%.2f grace=%.1fs",
                 REST_SLOW_ENABLE ? "켬" : "끔(기본)", REST_SLOW_TOPIC.c_str(),
-                REST_SLOW_STALE_S, REST_SLOW_ENTER_HOLD_S, REST_SLOW_HZ);
+                REST_SLOW_STALE_S, REST_SLOW_ENTER_HOLD_S, REST_SLOW_HZ, REST_SLOW_INIT_GRACE_S);
 
     fsSettings.release();
 }

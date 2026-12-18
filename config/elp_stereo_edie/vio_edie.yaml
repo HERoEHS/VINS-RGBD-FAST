@@ -519,14 +519,17 @@ warmup_gate_budget_samples: 3000
 #   rest_slow_topic: mind 가 내는 std_msgs/String "rest"/"awake" 토픽.
 #   rest_slow_stale_s: 마지막 rest 신호가 이보다 오래되면 끊김으로 본다 [s].
 #   rest_slow_enter_hold_s: rest 가 이만큼 연속이어야 쉰다 [s].
-#   rest_slow_hz: 쉬는 동안(VINS NON_LINEAR) 프레임 받기 상한 [장/s]. 0.5 로 낮출 수도 있다.
-#   ※INITIAL(재부팅·고장 뒤)이면 쉬는 중이어도 평소 frontend_freq 유지 — 창 10장을 1 Hz 로 채우지 않게.
+#   rest_slow_hz: 쉬는 동안(VINS NON_LINEAR) 받는 장 수 [장/s] — "마지막 받은 장에서 1/hz 초" 간격 문이라 1.0 이면
+#     정확히 1 장/s(평균식 제한기가 아니어서 반올림·특징 0 개 장에 안 흔들림). 0 이하·frontend_freq 이상이면 1.0.
+#   rest_slow_init_grace_s: 해가 선 뒤 이만큼은 쉬는 중이어도 평소 주기 [s] — 쉬는 중 VINS 가 스스로 재부팅한 뒤
+#     막 선 상태를 10 Hz 로 수렴시키려고. INITIAL(해 없음)이면 늘 평소 주기.
 # ================================================================
 rest_slow_enable: 0
 rest_slow_topic: "/edie/system/rest_mode"
 rest_slow_stale_s: 2.0
 rest_slow_enter_hold_s: 2.0
 rest_slow_hz: 1.0
+rest_slow_init_grace_s: 5.0
 
 # ================================================================
 # Zero-velocity Update (ZUPT, SW1-1837) — 정지 시 속도 0 제약 → z drift 완화

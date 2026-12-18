@@ -336,6 +336,7 @@ extern std::string REST_SLOW_TOPIC;           // std_msgs/String "rest"/"awake" 
 extern double      REST_SLOW_STALE_S;         // 신호 나이가 이보다 크면 끊김
 extern double      REST_SLOW_ENTER_HOLD_S;    // rest 연속 유지 시간
 extern double      REST_SLOW_HZ;              // 쉬는 동안 받기 상한 [장/s]
+extern double REST_SLOW_INIT_GRACE_S;  // 해가 선 뒤 이만큼은 쉬는 중이어도 평소 주기 [s]
 
 void readParameters(rclcpp::Node* node);
 

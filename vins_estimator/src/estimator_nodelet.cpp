@@ -176,6 +176,8 @@ private:
     std::atomic<int64_t> rest_msg_recv_ns_{0};
     std::atomic<bool>    rest_wake_awake_{false};
     std::atomic<bool>    nonlinear_now_{false};  // 백엔드가 solver_flag == NON_LINEAR 를 미러링
+    std::atomic<double>  nonlinear_since_s_{0.0};  // 거울이 거짓→참이 된 steady 시각(재초기화 뒤 유예용)
+    double               slow_last_admit_t_{0.0};  // 트래커 전용 — 저속 간격 문의 마지막 받은 장 시각
     std::atomic<bool>    slow_mode_{false};      // 트래커가 실제 저속 모드일 때만 참(1분 로그용)
     std::atomic<double>  rest_slow_start_steady_s_{0.0};
     double               next_rest_log_s_{0.0};  // 타이머 스레드 전용
@@ -243,13 +245,21 @@ private:
             estimator.captureRebootSeed(estimator.Headers[estimator.frame_count]);
         estimator.clearState();
         estimator.setParameter();
-        nonlinear_now_.store(false);  // clearState 뒤 INITIAL — 트래커가 잠금 없이 읽는 거울
+        setNonlinearMirror(false);  // clearState 뒤 INITIAL — 트래커가 잠금 없이 읽는 거울
         m_feature.lock();
         while (!feature_buf.empty()) feature_buf.pop();
         m_feature.unlock();
         estimator.reset_request_ = false;  // clearState 뒤 → 이후는 INITIAL이 예측 게이트를 막는다
         tracker_reset_request_ = true;
         return true;
+    }
+
+    // 해 섬 거울 쓰기 — 거짓→참 순간을 기록한다(m_backend 를 쥔 곳에서만 부름).
+    void setNonlinearMirror(bool v)
+    {
+        if (v && !nonlinear_now_.load())
+            nonlinear_since_s_.store(steadyNowS());
+        nonlinear_now_.store(v);
     }
 
     static int64_t steadyNowNs()
@@ -540,7 +550,7 @@ private:
                         estimator.captureRebootSeed(estimator.Headers[estimator.frame_count]);
                     estimator.clearState();
                     estimator.setParameter();
-                    nonlinear_now_.store(false);  // clearState 뒤 INITIAL — 트래커가 잠금 없이 읽는 거울
+                    setNonlinearMirror(false);  // clearState 뒤 INITIAL — 트래커가 잠금 없이 읽는 거울
                     m_backend.unlock();
                     last_imu_t = 0;
                     // [SW1-1964 V1] 영상 불연속(앞·뒤) — 휠 역행이 뒤따를 때만 깃발이 쓰인다
@@ -561,9 +571,9 @@ private:
                 {
                     const bool want_slow = want_slow_.load();
                     const bool nonlinear = nonlinear_now_.load();
-                    const double eff_hz = rest_slow::RestSlowEffectiveHz(
-                        REST_SLOW_ENABLE, want_slow, nonlinear, FRONTEND_FREQ, REST_SLOW_HZ);
-                    const bool slow = eff_hz != FRONTEND_FREQ;
+                    const bool slow      = rest_slow::RestSlowWanted(
+                        true, want_slow, nonlinear, steadyNowS() - nonlinear_since_s_.load(),
+                        REST_SLOW_INIT_GRACE_S);
                     if (want_slow && !nonlinear)
                     {
                         if (!rest_initial_logged_)
@@ -574,27 +584,37 @@ private:
                     }
                     else
                         rest_initial_logged_ = false;
-                    // 제한기는 "기준 이후 평균 장수/s" 로 판정 — 모드 바뀜 순간 기준을 새로 잡고 이 프레임은 버린다.
+                    // 모드 바뀜 순간 평균식 제한기 기준을 새로 잡고(평소 주기로 돌아올 때 몰림 방지) 이 프레임은 버린다.
                     if (slow != slow_mode_prev_)
                     {
                         if (slow)
                         {
                             rest_slow_start_steady_s_.store(steadyNowS());
-                            RCLCPP_INFO(get_logger(), "[REST-SLOW] 저속 시작 %.1f Hz", REST_SLOW_HZ);
+                            RCLCPP_INFO(get_logger(), "[REST-SLOW] 저속 시작 %.2f Hz", REST_SLOW_HZ);
                         }
                         else
                         {
+                            // 쉬기는 그대로인데 해가 내려가 끝났으면(VINS 스스로 재부팅) 까닭 = reinit
+                            const char *why = want_slow ? "reinit"
+                                                        : (rest_wake_awake_.load() ? "awake" : "stale");
                             RCLCPP_INFO(get_logger(), "[REST-SLOW] 저속 끝 쉰 %.1f s 까닭=%s",
-                                        steadyNowS() - rest_slow_start_steady_s_.load(),
-                                        rest_wake_awake_.load() ? "awake" : "stale");
+                                        steadyNowS() - rest_slow_start_steady_s_.load(), why);
                         }
                         slow_mode_prev_ = slow;
                         slow_mode_.store(slow);
                         rate_limiter_.restart(time_color);
-                        pub_count = 0;
+                        pub_count          = 0;
+                        slow_last_admit_t_ = 0.0;
                         continue;
                     }
-                    if (!rate_limiter_.admit(time_color, slow ? REST_SLOW_HZ : FRONTEND_FREQ))
+                    if (slow)
+                    {
+                        // 저속은 간격 문 — 평균식 제한기는 1.0 이 실제 1.5 장/s 이고, 특징 0 개 장의 restart 에 풀린다.
+                        if (!rest_slow::SlowIntervalAdmit(time_color, slow_last_admit_t_, REST_SLOW_HZ))
+                            continue;
+                        slow_last_admit_t_ = time_color;
+                    }
+                    else if (!rate_limiter_.admit(time_color, FRONTEND_FREQ))
                     {
                         RCLCPP_DEBUG(get_logger(), "Skip this frame.%f", rate_limiter_.rate(time_color));
                         continue;
@@ -778,7 +798,7 @@ private:
             //   m_backend 를 쥔 뒤라 solver_flag 가 판단 도중 안 바뀐다(트래커 재시작 길도 m_backend 를 쥐고 바꾼다).
             //   줄 엿보기·꺼내기는 m_feature 를 한 번 쥔 안에서 함께 한다 — 잠금 순서 m_backend → m_feature(consumeResetRequest 와 같음).
             const bool lag_cap_nonlinear = estimator.solver_flag == Estimator::NON_LINEAR;
-            nonlinear_now_.store(lag_cap_nonlinear);  // 트래커가 잠금 없이 읽는 해 섬 거울
+            setNonlinearMirror(lag_cap_nonlinear);  // 트래커가 잠금 없이 읽는 해 섬 거울
             {
                 lag_cap::TakeContext ctx;
                 ctx.cap_cfg          = LAG_CAP_S;
@@ -882,7 +902,7 @@ private:
 
             TicToc t_processImage;
             estimator.processImage(feature_msg.second, feature_msg.first.first);
-            nonlinear_now_.store(estimator.solver_flag == Estimator::NON_LINEAR);
+            setNonlinearMirror(estimator.solver_flag == Estimator::NON_LINEAR);
             // [SW1-2155 E-4] 간격 지킴의 '마지막 처리 프레임' — processImage 를 부를 때마다(INITIAL 포함) 갱신
             lag_cap_last_processed_t_ = lag_cap_header_t;
 
