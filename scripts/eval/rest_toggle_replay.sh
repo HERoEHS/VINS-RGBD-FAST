@@ -41,6 +41,9 @@ INPUT_TOPICS=(
   /edie/r_leg_position_controller/command
   /tf_static
 )
+# EXTRA_TOPICS: 실제 조건을 재현하려고 함께 틀 토픽(예: 녹화된 T3 들림 /edie/localization/lift — 들림 보류는 이 신호가 있어야 동작).
+#   주입기가 같은 토픽을 내는 장면(SCENARIO=lift)에서는 쓰지 말 것.
+for T in ${EXTRA_TOPICS:-}; do INPUT_TOPICS+=("$T"); done
 SELECTED=()
 if [ -f "$BAG/metadata.yaml" ]; then
   for T in "${INPUT_TOPICS[@]}"; do
@@ -64,7 +67,7 @@ BAG_END_S=""
   echo "binary=$BIN"; echo "binary_md5=$(md5sum < "$BIN" | cut -d' ' -f1)"
   echo "vins_head=$(git -C "$VINS_ROOT" rev-parse HEAD) dirty=$(git -C "$VINS_ROOT" status --porcelain | wc -l)"
   echo "bag=$BAG"; echo "topics=${SELECTED[*]}"; echo "start=$(date -Is)"
-  echo "seed=$SEED"; echo "toggles=$TOGGLES"; echo "lead_s=$LEAD_S"; echo "scenario=$SCENARIO"
+  echo "seed=$SEED"; echo "toggles=$TOGGLES"; echo "lead_s=$LEAD_S"; echo "extra_topics=${EXTRA_TOPICS:-}"; echo "scenario=$SCENARIO"
   echo "inject_csv=$INJ_CSV"; echo "proc_csv=$PROC"; echo "report=$REPORT"
   echo "bag_duration_s=${BAG_DUR_S:-unknown}"; echo "bag_end_s=${BAG_END_S:-unknown}"
 } > "$META"
@@ -95,7 +98,7 @@ SAMP=$!
 sleep 3
 
 # ② 주입기 — bag 재생과 같은 시각에 띄운다
-"${CLEAN[@]}" "$ENVSETUP; exec python3 -c \"$PYWRAP\" $INJ --scenario $SCENARIO --seed $SEED --toggles $TOGGLES --lead-s $LEAD_S --out $INJ_CSV" > "$OUT/$LABEL.inject.log" 2>&1 &
+"${CLEAN[@]}" "$ENVSETUP; exec python3 -c \"$PYWRAP\" $INJ --scenario $SCENARIO ${INJ_SCRIPT:+--script $INJ_SCRIPT} --seed $SEED --toggles $TOGGLES --lead-s $LEAD_S --out $INJ_CSV" > "$OUT/$LABEL.inject.log" 2>&1 &
 INJP=$!
 
 # ④ bag 재생(입력 토픽만)

@@ -85,6 +85,21 @@ def build_lift_json(state, lift_seq, wall_s, session_start_s):
     )
 
 
+def build_script_plan(spec):
+    """'awake:8,rest:20.7,awake:300' → 고정 일정. 깸 직후 곧 움직이는 장면처럼 시각을 정해 재현할 때 쓴다."""
+    plan = []
+    for part in [x for x in spec.split(",") if x.strip()]:
+        kind, dur = part.strip().split(":")
+        kind = kind.strip()
+        if kind not in ("awake", "rest", "silence"):
+            raise ValueError(f"script 종류 모름: {kind}")
+        plan.append({"kind": kind, "data": "" if kind == "silence" else kind,
+                     "dur": float(dur), "role": "toggle"})
+    if not plan:
+        raise ValueError("script 일정이 비었음")
+    return plan
+
+
 def plan_segments_with_times(plan, start_wall=0.0):
     """[{kind, data, dur, role, t0}] — start_wall 기준 구간 시작 시각."""
     out = []
@@ -107,8 +122,10 @@ def write_plan_only(path, plan):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description="rest_mode injector (random toggles or lift scenario)")
-    p.add_argument("--scenario", choices=("random", "lift"), default="random",
-                   help="random=무작위 rest/awake (기본), lift=고정 들림 장면")
+    p.add_argument("--scenario", choices=("random", "lift", "script"), default="random",
+                   help="random=무작위 rest/awake (기본), lift=고정 들림 장면, script=--script 로 준 고정 일정")
+    p.add_argument("--script", default="",
+                   help='script 장면 일정 "종류:초,..." (종류 = awake|rest|silence), 예 "awake:8,rest:20.7,awake:300"')
     p.add_argument("--seed", type=int, default=None,
                    help="무작위 모드 일정 씨앗(필수)")
     p.add_argument("--toggles", type=int, default=100,
@@ -233,6 +250,8 @@ def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.scenario == "lift":
         plan = build_lift_plan(args.lead_s)
+    elif args.scenario == "script":
+        plan = build_script_plan(args.script)
     else:
         if args.seed is None:
             sys.stderr.write("--seed is required for random scenario\n")
