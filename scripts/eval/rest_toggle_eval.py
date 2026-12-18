@@ -202,7 +202,7 @@ def simulate_expected(publishes, segments=None, grid_s=GRID_S):
     return rises, falls, intervals, [p[0] for p in publishes]
 
 
-LOG_TS_RE = re.compile(r"^\[(?:INFO|WARN|ERROR|DEBUG|FATAL)\]\s*\[([0-9]+(?:\.[0-9]+)?)\]")
+LOG_TS_RE = re.compile(r"\[(?:INFO|WARN|ERROR|DEBUG|FATAL)\]\s*\[([0-9]+(?:\.[0-9]+)?)\]")  # 줄 머리에 잘린 "position: …" 출력이 붙을 수 있어 줄 어디서든 찾는다
 
 
 def parse_log(path):
@@ -222,13 +222,16 @@ def parse_log(path):
         return events
     crash_re = re.compile(r"Segmentation fault|SIGSEGV|Assertion|terminate called|core dumped")
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        # VINS 의 터미널 위치 출력("position: x, y, z\r", 줄바꿈 없음, 다른 스레드)이 로그 줄 한가운데에 끼어든다
+        #   ("[vins_esti" + 위치 출력 + "mator]: …") — 끼어든 조각을 지워 원래 줄을 되살린다.
+        pos_re = re.compile(r"position: [-+0-9.eE, ]*\r")
+        for line in (pos_re.sub("", raw) for raw in f):
             events["crash_markers"] += len(crash_re.findall(line))
             if "[REBOOT-SEED]" in line and "까닭=rest" not in line:
                 events["reboot_non_rest"] += 1
             if "system reboot" in line:
                 events["system_reboot"] += 1
-            m = LOG_TS_RE.match(line)
+            m = LOG_TS_RE.search(line)
             if not m:
                 continue
             t = float(m.group(1))
